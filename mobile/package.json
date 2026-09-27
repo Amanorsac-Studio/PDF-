@@ -3,7 +3,9 @@
   "version": "1.0.0",
   "main": "index.ts",
   "dependencies": {
+    "@expo/vector-icons": "^15.1.1",
     "@react-native-async-storage/async-storage": "^2.2.0",
+    "@react-navigation/bottom-tabs": "^7.19.2",
     "@react-navigation/native": "^7.4.1",
     "@react-navigation/native-stack": "^7.19.2",
     "base64-js": "^1.5.1",
@@ -13,6 +15,7 @@
     "expo-file-system": "~57.0.7",
     "expo-image-manipulator": "~14.0.7",
     "expo-image-picker": "~17.0.9",
+    "expo-linear-gradient": "~15.0.7",
     "expo-media-library": "~18.2.0",
     "expo-sharing": "~14.0.7",
     "expo-status-bar": "~57.0.1",
