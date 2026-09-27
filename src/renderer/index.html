@@ -95,6 +95,7 @@
       <button class="nav-item" data-panel="starred"><span class="ni">⭐</span> Starred</button>
       <button class="nav-item" id="nav-documents"><span class="ni">📁</span> Documents</button>
       <button class="nav-item" data-panel="pages"><span class="ni">📄</span> Pages</button>
+      <button class="nav-item" data-panel="outline"><span class="ni">🔖</span> Outline</button>
     </aside>
 
     <!-- Switchable side panel -->
@@ -108,6 +109,15 @@
 
     <!-- Viewer -->
     <section id="viewer-wrap">
+      <div id="search-bar" class="hidden">
+        <span class="sb-icon">🔍</span>
+        <input id="search-input" type="text" placeholder="Find in document" />
+        <span id="search-count"></span>
+        <label class="sb-case" title="Match case"><input type="checkbox" id="search-case" /> Aa</label>
+        <button id="search-prev" class="icon-btn" title="Previous match (Shift+Enter)" disabled>∧</button>
+        <button id="search-next" class="icon-btn" title="Next match (Enter)" disabled>∨</button>
+        <button id="search-close" class="icon-btn" title="Close (Esc)">✕</button>
+      </div>
       <div id="viewer">
         <div id="empty-state">
           <h1>QuickPDF Editor</h1>
@@ -150,6 +160,22 @@
         <button class="rp-btn" id="rp-merge">🧩 Merge PDFs</button>
       </div>
     </aside>
+  </div>
+
+  <!-- Merge modal -->
+  <div id="merge-modal" class="modal hidden">
+    <div class="modal-box" style="width:540px">
+      <div class="modal-title">🧩 Merge PDFs</div>
+      <p class="modal-note">Documents are combined top to bottom. Reorder them before merging.</p>
+      <div id="merge-list"></div>
+      <p id="merge-warn" class="modal-note hidden"></p>
+      <div class="modal-actions">
+        <button id="merge-add" class="btn-secondary">Add files…</button>
+        <div style="flex:1"></div>
+        <button id="merge-cancel" class="btn-secondary">Cancel</button>
+        <button id="merge-go" class="btn-primary">Merge</button>
+      </div>
+    </div>
   </div>
 
   <!-- Password modal -->

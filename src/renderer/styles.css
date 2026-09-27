@@ -305,3 +305,81 @@ body.dark #doc-banner.danger { background: #3d1f1f; color: #f3b0b0; border-botto
 .modal-title { font-weight: 600; font-size: 15px; margin-bottom: 14px; }
 #sig-canvas { border: 1px dashed #c9c9d4; border-radius: 8px; background: #fff; cursor: crosshair; display: block; }
 .modal-actions { display: flex; gap: 8px; margin-top: 14px; }
+
+/* Merge dialog */
+#merge-list {
+  border: 1px solid var(--border); border-radius: 10px;
+  max-height: 260px; overflow-y: auto; margin-bottom: 12px;
+}
+.merge-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 10px; border-bottom: 1px solid var(--border); font-size: 13px;
+}
+.merge-row:last-child { border-bottom: none; }
+.merge-row .mi { font-size: 14px; }
+.merge-row .mname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.merge-row .mpages { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.merge-row .mcur { color: var(--accent); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.merge-row .mbtn {
+  background: none; border: 1px solid var(--border); border-radius: 6px;
+  width: 24px; height: 24px; cursor: pointer; color: var(--text);
+  display: inline-flex; align-items: center; justify-content: center; font-size: 12px;
+}
+.merge-row .mbtn:hover:not(:disabled) { background: var(--bg); }
+.merge-row .mbtn:disabled { opacity: 0.3; cursor: default; }
+.merge-empty { padding: 20px; text-align: center; color: var(--muted); font-size: 13px; }
+
+/* Text layer — selectable text above the raster, below annotations */
+.text-layer {
+  position: absolute; inset: 0; overflow: hidden;
+  opacity: 1; line-height: 1;
+  pointer-events: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 1;
+}
+.text-layer.selectable { pointer-events: auto; }
+.text-layer span, .text-layer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.text-layer ::selection { background: rgba(108, 92, 231, 0.35); }
+.text-layer mark.search-hit {
+  background: rgba(255, 212, 59, 0.55);
+  color: transparent;
+  border-radius: 2px;
+}
+.text-layer mark.search-hit.current { background: rgba(255, 145, 0, 0.75); }
+
+.page-container canvas.anno-layer { z-index: 2; }
+.page-container .form-layer { z-index: 3; }
+
+/* Find bar */
+#search-bar {
+  position: absolute; top: 14px; right: 26px; z-index: 45;
+  display: flex; align-items: center; gap: 6px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 7px 10px;
+  box-shadow: 0 6px 24px rgba(30, 30, 60, 0.16);
+}
+.sb-icon { font-size: 12px; }
+#search-input {
+  border: none; outline: none; background: none; color: var(--text);
+  font-size: 13px; width: 190px;
+}
+#search-count { font-size: 12px; color: var(--muted); min-width: 62px; text-align: right; }
+.sb-case {
+  font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 3px;
+  border-left: 1px solid var(--border); padding-left: 8px; cursor: pointer;
+}
+
+/* Outline panel */
+.outline-item {
+  display: block; width: 100%; text-align: left; cursor: pointer;
+  background: none; border: none; color: var(--text);
+  font-size: 12.5px; padding: 6px 8px; border-radius: 6px; line-height: 1.35;
+}
+.outline-item:hover { background: var(--bg); }

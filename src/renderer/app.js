@@ -1,4 +1,5 @@
 import * as pdfjsLib from '../../node_modules/pdfjs-dist/build/pdf.mjs';
+import { TextLayer } from '../../node_modules/pdfjs-dist/build/pdf.mjs';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   '../../node_modules/pdfjs-dist/build/pdf.worker.mjs',
@@ -37,7 +38,8 @@ const state = {
   undoStack: [],
   redoStack: [],
   dirty: false,
-  panel: 'recent'
+  panel: 'recent',
+  outline: []
 };
 
 const pageViews = []; // { container, pdfCanvas, annoCanvas, formLayer, viewport, page }
@@ -200,6 +202,7 @@ async function loadPdf(filePath, arrayBuffer) {
     }
 
     await loadFormFields();
+    await loadOutline();
 
     $('empty-state')?.remove();
     await renderAll();
@@ -367,10 +370,16 @@ async function renderPage(pageIdx) {
   };
   const pdfCanvas = mk('pdf-layer');
   const annoCanvas = mk(`anno-layer tool-${state.tool}`);
+  const textLayerDiv = document.createElement('div');
+  textLayerDiv.className = 'text-layer';
+  textLayerDiv.style.width = `${viewport.width}px`;
+  textLayerDiv.style.height = `${viewport.height}px`;
+  textLayerDiv.style.setProperty('--scale-factor', String(viewport.scale));
   const formLayer = document.createElement('div');
   formLayer.className = `form-layer${state.formMode ? ' on' : ''}`;
 
   container.appendChild(pdfCanvas);
+  container.appendChild(textLayerDiv);
   container.appendChild(annoCanvas);
   container.appendChild(formLayer);
   viewer.appendChild(container);
@@ -379,9 +388,239 @@ async function renderPage(pageIdx) {
   ctx.scale(dpr, dpr);
   await page.render({ canvasContext: ctx, viewport }).promise;
 
-  pageViews[pageIdx] = { container, pdfCanvas, annoCanvas, formLayer, viewport, page };
+  // Selectable, searchable text sits above the raster but below the annotation canvas.
+  try {
+    const textContent = await page.getTextContent();
+    const layer = new TextLayer({ textContentSource: textContent, container: textLayerDiv, viewport });
+    await layer.render();
+  } catch (e) {
+    console.warn(`Text layer failed on page ${pageIdx + 1}:`, e.message);
+  }
+
+  pageViews[pageIdx] = { container, pdfCanvas, annoCanvas, textLayerDiv, formLayer, viewport, page };
+  applyToolPointerEvents(pageIdx);
   drawAnnotations(pageIdx);
   attachPageEvents(pageIdx);
+  if (searchState.query) highlightPage(pageIdx);
+}
+
+// ---------------- Text layer, search, outline ----------------
+
+// In Select mode the annotation canvas stops intercepting so the text layer can
+// receive the drag; annotation hits are caught on the container first instead.
+function applyToolPointerEvents(pageIdx) {
+  const view = pageViews[pageIdx];
+  if (!view) return;
+  const selectMode = state.tool === 'select';
+  view.annoCanvas.style.pointerEvents = selectMode ? 'none' : 'auto';
+  view.textLayerDiv.classList.toggle('selectable', selectMode);
+}
+
+function applyToolPointerEventsAll() {
+  for (let i = 0; i < pageViews.length; i++) applyToolPointerEvents(i);
+}
+
+const searchState = {
+  query: '',
+  caseSensitive: false,
+  matches: [],      // { pageIdx, spanIdx, start, end }
+  current: -1
+};
+
+// Flatten a page's text spans into one string plus an index back to the span
+// each character came from, so a match spanning spans can still be highlighted.
+function pageTextIndex(pageIdx) {
+  const view = pageViews[pageIdx];
+  if (!view) return null;
+  const spans = [...view.textLayerDiv.querySelectorAll('span')]
+    .filter(s => !s.classList.contains('search-hit'));
+  let text = '';
+  const map = [];
+  spans.forEach((span, spanIdx) => {
+    const t = span.textContent || '';
+    for (let i = 0; i < t.length; i++) map.push({ spanIdx, offset: i });
+    text += t;
+  });
+  return { spans, text, map };
+}
+
+function clearHighlights(pageIdx) {
+  const view = pageViews[pageIdx];
+  if (!view) return;
+  view.textLayerDiv.querySelectorAll('span').forEach((span) => {
+    if (span.querySelector('mark')) span.textContent = span.textContent;
+  });
+}
+
+function highlightPage(pageIdx) {
+  const view = pageViews[pageIdx];
+  if (!view || !searchState.query) return;
+  clearHighlights(pageIdx);
+
+  const idx = pageTextIndex(pageIdx);
+  if (!idx || !idx.text) return;
+
+  const hay = searchState.caseSensitive ? idx.text : idx.text.toLowerCase();
+  const needle = searchState.caseSensitive ? searchState.query : searchState.query.toLowerCase();
+  if (!needle) return;
+
+  // Collect the character ranges each span needs marked.
+  const perSpan = new Map();
+  let from = 0;
+  while (true) {
+    const at = hay.indexOf(needle, from);
+    if (at === -1) break;
+    for (let c = at; c < at + needle.length; c++) {
+      const m = idx.map[c];
+      if (!m) continue;
+      if (!perSpan.has(m.spanIdx)) perSpan.set(m.spanIdx, []);
+      perSpan.get(m.spanIdx).push(m.offset);
+    }
+    from = at + needle.length;
+  }
+
+  for (const [spanIdx, offsets] of perSpan) {
+    const span = idx.spans[spanIdx];
+    if (!span) continue;
+    const t = span.textContent || '';
+    const hit = new Set(offsets);
+    const frag = document.createDocumentFragment();
+    let buf = '';
+    let marking = false;
+    const flush = () => {
+      if (!buf) return;
+      if (marking) {
+        const m = document.createElement('mark');
+        m.className = 'search-hit';
+        m.textContent = buf;
+        frag.appendChild(m);
+      } else {
+        frag.appendChild(document.createTextNode(buf));
+      }
+      buf = '';
+    };
+    for (let i = 0; i < t.length; i++) {
+      const on = hit.has(i);
+      if (on !== marking) { flush(); marking = on; }
+      buf += t[i];
+    }
+    flush();
+    span.textContent = '';
+    span.appendChild(frag);
+  }
+}
+
+async function runSearch(query) {
+  searchState.query = query;
+  searchState.matches = [];
+  searchState.current = -1;
+
+  if (!query || !state.pdfDoc) {
+    for (let i = 0; i < pageViews.length; i++) clearHighlights(i);
+    updateSearchUI();
+    return;
+  }
+
+  // Count matches across the whole document, not just rendered pages.
+  const needle = searchState.caseSensitive ? query : query.toLowerCase();
+  for (let i = 0; i < state.pages.length; i++) {
+    const page = await state.pdfDoc.getPage(state.pages[i].srcIndex + 1);
+    const content = await page.getTextContent();
+    const text = content.items.map(it => it.str).join('');
+    const hay = searchState.caseSensitive ? text : text.toLowerCase();
+    let from = 0;
+    while (true) {
+      const at = hay.indexOf(needle, from);
+      if (at === -1) break;
+      searchState.matches.push({ pageIdx: i, at });
+      from = at + needle.length;
+    }
+    highlightPage(i);
+  }
+
+  if (searchState.matches.length) gotoMatch(0);
+  updateSearchUI();
+}
+
+function gotoMatch(n) {
+  if (!searchState.matches.length) return;
+  const count = searchState.matches.length;
+  searchState.current = ((n % count) + count) % count;
+  const m = searchState.matches[searchState.current];
+
+  document.querySelectorAll('mark.search-hit.current').forEach(e => e.classList.remove('current'));
+  goToPage(m.pageIdx);
+
+  const view = pageViews[m.pageIdx];
+  if (view) {
+    // Nth hit on this page, in document order.
+    const onPage = searchState.matches.filter(x => x.pageIdx === m.pageIdx).indexOf(m);
+    const hits = view.textLayerDiv.querySelectorAll('mark.search-hit');
+    const target = hits[onPage] || hits[0];
+    if (target) {
+      target.classList.add('current');
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+  updateSearchUI();
+}
+
+function updateSearchUI() {
+  const count = searchState.matches.length;
+  $('search-count').textContent = count
+    ? `${searchState.current + 1} / ${count}`
+    : (searchState.query ? 'No matches' : '');
+  $('search-prev').disabled = count === 0;
+  $('search-next').disabled = count === 0;
+}
+
+function openSearch() {
+  $('search-bar').classList.remove('hidden');
+  const input = $('search-input');
+  input.focus();
+  input.select();
+}
+
+function closeSearch() {
+  $('search-bar').classList.add('hidden');
+  searchState.query = '';
+  searchState.matches = [];
+  searchState.current = -1;
+  for (let i = 0; i < pageViews.length; i++) clearHighlights(i);
+  updateSearchUI();
+}
+
+// ---------------- Outline / bookmarks ----------------
+
+async function loadOutline() {
+  state.outline = [];
+  if (!state.pdfDoc) return;
+  try {
+    const raw = await state.pdfDoc.getOutline();
+    if (!raw) return;
+    const flatten = (nodes, depth) => {
+      for (const n of nodes) {
+        state.outline.push({ title: n.title, dest: n.dest, depth });
+        if (n.items && n.items.length) flatten(n.items, depth + 1);
+      }
+    };
+    flatten(raw, 0);
+  } catch (e) {
+    console.warn('Outline read failed:', e.message);
+  }
+}
+
+async function gotoOutlineDest(dest) {
+  try {
+    const explicit = typeof dest === 'string' ? await state.pdfDoc.getDestination(dest) : dest;
+    if (!explicit) return;
+    const ref = explicit[0];
+    const srcIndex = await state.pdfDoc.getPageIndex(ref);
+    const idx = state.pages.findIndex(p => p.srcIndex === srcIndex);
+    if (idx >= 0) goToPage(idx);
+  } catch (e) {
+    setStatus(`Could not follow bookmark: ${e.message}`);
+  }
 }
 
 // ---------------- Side panel ----------------
@@ -390,7 +629,8 @@ function switchPanel(name) {
   state.panel = name;
   document.querySelectorAll('.nav-item[data-panel]').forEach(b =>
     b.classList.toggle('active', b.dataset.panel === name));
-  $('panel-title').textContent = { pages: 'Pages', recent: 'Recent', starred: 'Starred' }[name] || name;
+  $('panel-title').textContent =
+    { pages: 'Pages', recent: 'Recent', starred: 'Starred', outline: 'Outline' }[name] || name;
   $('side-panel').classList.remove('hidden');
   renderPanel();
 }
@@ -398,6 +638,26 @@ function switchPanel(name) {
 function renderPanel() {
   const content = $('panel-content');
   content.innerHTML = '';
+
+  if (state.panel === 'outline') {
+    if (!state.pages.length) {
+      content.innerHTML = '<div class="panel-empty">No document open.</div>';
+    } else if (!state.outline.length) {
+      content.innerHTML = '<div class="panel-empty">This document has no bookmarks.</div>';
+    } else {
+      for (const item of state.outline) {
+        const b = document.createElement('button');
+        b.className = 'outline-item';
+        b.textContent = item.title;
+        b.title = item.title;
+        b.style.paddingLeft = `${8 + item.depth * 12}px`;
+        if (item.depth === 0) b.style.fontWeight = '600';
+        b.addEventListener('click', () => gotoOutlineDest(item.dest));
+        content.appendChild(b);
+      }
+    }
+    return;
+  }
 
   if (state.panel === 'pages') {
     if (!state.pages.length) {
@@ -634,10 +894,13 @@ function redrawAllAnnotations() {
 
 function attachPageEvents(pageIdx) {
   const view = pageViews[pageIdx];
-  const canvas = view.annoCanvas;
+  // Listen on the container: in Select mode the annotation canvas is
+  // pointer-events:none so the text layer can handle selection, but events
+  // still bubble up to here.
+  const canvas = view.container;
 
   const toPdfPoint = (evt) => {
-    const rect = canvas.getBoundingClientRect();
+    const rect = view.annoCanvas.getBoundingClientRect();
     const [px, py] = view.viewport.convertToPdfPoint(evt.clientX - rect.left, evt.clientY - rect.top);
     return { x: px, y: py };
   };
@@ -649,6 +912,17 @@ function attachPageEvents(pageIdx) {
   canvas.addEventListener('mousedown', (evt) => {
     setCurrentPage(pageIdx);
     const pdfPt = toPdfPoint(evt);
+
+    // Select mode: claim the event only when an annotation is actually under
+    // the cursor, otherwise let it through so the text layer can select.
+    if (state.tool === 'select') {
+      const overAnnotation = hitTest(pageIdx, pdfPt);
+      if (overAnnotation === null || overAnnotation === undefined) {
+        if (state.selected) { state.selected = null; redrawAllAnnotations(); }
+        return;
+      }
+      evt.preventDefault();
+    }
 
     if (state.tool === 'draw' || state.tool === 'highlight') {
       drawing = {
@@ -1192,28 +1466,173 @@ async function save(as = false) {
 
 // ---------------- Merge ----------------
 
-async function mergePdfs() {
-  const files = await window.api.openMultiplePdfs();
-  if (!files || files.length < 2) {
-    if (files) setStatus('Select at least 2 PDFs to merge');
-    return;
+// Documents queued in the merge dialog, in output order.
+let mergeQueue = [];
+
+async function describePdf(bytes) {
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  let fields = 0;
+  try { fields = doc.getForm().getFields().length; } catch { /* no AcroForm */ }
+  return { pages: doc.getPageCount(), fields, encrypted: !!doc.isEncrypted };
+}
+
+async function openMergeDialog() {
+  mergeQueue = [];
+
+  // The document already open is the one people expect to merge into.
+  if (state.originalBytes) {
+    try {
+      const info = await describePdf(state.originalBytes);
+      mergeQueue.push({
+        name: basename(state.filePath) || 'Current document',
+        data: state.originalBytes.slice(0),
+        current: true,
+        ...info
+      });
+    } catch (e) { console.warn('Could not queue current document:', e.message); }
   }
-  setStatus(`Merging ${files.length} PDFs…`);
+
+  renderMergeList();
+  $('merge-modal').classList.remove('hidden');
+}
+
+async function addFilesToMerge() {
+  const files = await window.api.openMultiplePdfs();
+  if (!files) return;
+  for (const f of files) {
+    try {
+      const info = await describePdf(f.data);
+      mergeQueue.push({ name: basename(f.filePath), data: f.data, current: false, ...info });
+    } catch (e) {
+      setStatus(`Could not read ${basename(f.filePath)}: ${e.message}`);
+    }
+  }
+  renderMergeList();
+}
+
+function renderMergeList() {
+  const list = $('merge-list');
+  list.innerHTML = '';
+
+  if (!mergeQueue.length) {
+    list.innerHTML = '<div class="merge-empty">No documents queued. Choose &ldquo;Add files&hellip;&rdquo;.</div>';
+  } else {
+    mergeQueue.forEach((item, i) => {
+      const row = document.createElement('div');
+      row.className = 'merge-row';
+
+      const icon = document.createElement('span');
+      icon.className = 'mi';
+      icon.textContent = '\u{1F4C4}';
+
+      const name = document.createElement('span');
+      name.className = 'mname';
+      name.textContent = item.name;
+      name.title = item.name;
+
+      row.append(icon, name);
+
+      if (item.current) {
+        const tag = document.createElement('span');
+        tag.className = 'mcur';
+        tag.textContent = 'OPEN';
+        row.appendChild(tag);
+      }
+
+      const pages = document.createElement('span');
+      pages.className = 'mpages';
+      pages.textContent = `${item.pages} page${item.pages === 1 ? '' : 's'}` +
+        (item.fields ? ` · ${item.fields} field${item.fields === 1 ? '' : 's'}` : '');
+      row.appendChild(pages);
+
+      const mk = (label, title, disabled, fn) => {
+        const b = document.createElement('button');
+        b.className = 'mbtn';
+        b.textContent = label;
+        b.title = title;
+        b.disabled = disabled;
+        b.addEventListener('click', fn);
+        return b;
+      };
+      row.appendChild(mk('↑', 'Move up', i === 0, () => {
+        [mergeQueue[i - 1], mergeQueue[i]] = [mergeQueue[i], mergeQueue[i - 1]];
+        renderMergeList();
+      }));
+      row.appendChild(mk('↓', 'Move down', i === mergeQueue.length - 1, () => {
+        [mergeQueue[i + 1], mergeQueue[i]] = [mergeQueue[i], mergeQueue[i + 1]];
+        renderMergeList();
+      }));
+      row.appendChild(mk('✕', 'Remove', false, () => {
+        mergeQueue.splice(i, 1);
+        renderMergeList();
+      }));
+
+      list.appendChild(row);
+    });
+  }
+
+  // State what the merge will cost up front, rather than losing it silently.
+  const warn = $('merge-warn');
+  const withFields = mergeQueue.filter(i => i.fields > 0);
+  const encrypted = mergeQueue.filter(i => i.encrypted);
+  const notes = [];
+  if (withFields.length) {
+    notes.push('⚠️ ' + withFields.map(i => i.name).join(', ') +
+      ` contain${withFields.length === 1 ? 's' : ''} fillable form fields. Merging flattens them — ` +
+      'the values are kept, but the fields stop being editable.');
+  }
+  if (encrypted.length) {
+    notes.push('⚠️ ' + encrypted.map(i => i.name).join(', ') +
+      ' is encrypted and cannot be merged.');
+  }
+  warn.innerHTML = notes.join('<br>');
+  warn.classList.toggle('hidden', notes.length === 0);
+
+  const usable = mergeQueue.filter(i => !i.encrypted);
+  $('merge-go').disabled = usable.length < 2;
+  const total = usable.reduce((n, i) => n + i.pages, 0);
+  $('merge-go').textContent = usable.length >= 2 ? `Merge ${total} pages` : 'Merge';
+}
+
+function closeMergeDialog() {
+  $('merge-modal').classList.add('hidden');
+  mergeQueue = [];
+}
+
+async function runMerge() {
+  const sources = mergeQueue.filter(i => !i.encrypted);
+  if (sources.length < 2) return;
+  $('merge-modal').classList.add('hidden');
+  setStatus(`Merging ${sources.length} documents…`);
+
   try {
     const outDoc = await PDFDocument.create();
-    for (const f of files) {
-      const doc = await PDFDocument.load(f.data, { ignoreEncryption: true });
+    for (const src of sources) {
+      const doc = await PDFDocument.load(src.data, { ignoreEncryption: true });
+      // copyPages cannot carry an AcroForm, so bake filled values into the page
+      // content first rather than dropping them on the floor.
+      if (src.fields) {
+        try {
+          const form = doc.getForm();
+          form.updateFieldAppearances();
+          form.flatten();
+        } catch (e) { console.warn(`Flatten failed for ${src.name}:`, e.message); }
+      }
       const pages = await outDoc.copyPages(doc, doc.getPageIndices());
-      pages.forEach(p => outDoc.addPage(p));
+      pages.forEach(pg => outDoc.addPage(pg));
     }
     stampMetadata(outDoc);
     const bytes = await outDoc.save();
-    const savedPath = await window.api.savePdfAs('merged.pdf', bytes);
-    if (savedPath) {
-      setStatus(`Merged ${files.length} PDFs`);
-      const data = await window.api.readFile(savedPath);
-      await loadPdf(savedPath, data);
-    } else setStatus('');
+
+    // Load the result for review; the user saves when they are happy with it.
+    mergeQueue = [];
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await loadPdf(null, buf);
+    state.filePath = null;
+    document.title = 'QuickPDF Editor — merged (unsaved)';
+    markDirty();
+    updateQuickView();
+    setStatus(`Merged ${sources.length} documents into ${state.pages.length} pages — review, then Export to save`);
   } catch (err) {
     console.error(err);
     setStatus(`Merge failed: ${err.message}`);
@@ -1258,6 +1677,7 @@ function setTool(tool) {
   document.querySelectorAll('.tool').forEach(b => b.classList.remove('active'));
   $(`tool-${tool === 'ink' ? 'draw' : tool}`)?.classList.add('active');
   document.querySelectorAll('.anno-layer').forEach(c => { c.className = `anno-layer tool-${tool}`; });
+  applyToolPointerEventsAll();
   if (tool !== 'select') { state.selected = null; redrawAllAnnotations(); }
 }
 
@@ -1296,8 +1716,31 @@ function wireUp() {
   $('btn-open-big')?.addEventListener('click', openViaDialog);
   $('btn-save').addEventListener('click', () => save(false));
   $('btn-export').addEventListener('click', () => save(true));
-  $('btn-merge').addEventListener('click', mergePdfs);
-  $('btn-merge2').addEventListener('click', mergePdfs);
+  $('btn-merge').addEventListener('click', openMergeDialog);
+  $('btn-merge2').addEventListener('click', openMergeDialog);
+  // find bar
+  let searchTimer = null;
+  $('search-input').addEventListener('input', (e) => {
+    clearTimeout(searchTimer);
+    const q = e.target.value;
+    searchTimer = setTimeout(() => runSearch(q), 220);
+  });
+  $('search-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); gotoMatch(searchState.current + (e.shiftKey ? -1 : 1)); }
+    if (e.key === 'Escape') { e.preventDefault(); closeSearch(); }
+    e.stopPropagation();
+  });
+  $('search-case').addEventListener('change', (e) => {
+    searchState.caseSensitive = e.target.checked;
+    runSearch($('search-input').value);
+  });
+  $('search-prev').addEventListener('click', () => gotoMatch(searchState.current - 1));
+  $('search-next').addEventListener('click', () => gotoMatch(searchState.current + 1));
+  $('search-close').addEventListener('click', closeSearch);
+
+  $('merge-add').addEventListener('click', addFilesToMerge);
+  $('merge-cancel').addEventListener('click', closeMergeDialog);
+  $('merge-go').addEventListener('click', runMerge);
 
   // tools
   $('tool-select').addEventListener('click', () => setTool('select'));
@@ -1357,12 +1800,14 @@ function wireUp() {
   $('rp-text').addEventListener('click', () => { switchTab('home'); setTool('text'); });
   $('rp-highlight').addEventListener('click', () => { switchTab('home'); setTool('highlight'); });
   $('rp-watermark').addEventListener('click', addWatermark);
-  $('rp-merge').addEventListener('click', mergePdfs);
+  $('rp-merge').addEventListener('click', openMergeDialog);
 
   // keyboard
   document.addEventListener('keydown', (e) => {
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); openSearch(); return; }
+    if (e.key === 'Escape' && !$('search-bar').classList.contains('hidden')) { closeSearch(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); }
     if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.shiftKey && e.key === 'Z'))) { e.preventDefault(); redo(); }
     if (e.key === 'Delete' || e.key === 'Backspace') deleteSelectedAnnotation();
@@ -1387,15 +1832,15 @@ function wireUp() {
   }, { passive: true });
 
   // menu / open-with
-  window.api.onOpenPath(async ({ filePath, data, selftest }) => {
-    if (selftest) enableTestHooks();
+  window.api.onOpenPath(async ({ filePath, data, selftest, hooks }) => {
+    if (selftest || hooks) enableTestHooks();
     await loadPdf(filePath, data);
     if (selftest) runSelfTest();
   });
   window.api.onMenu('menu:open', openViaDialog);
   window.api.onMenu('menu:save', () => save(false));
   window.api.onMenu('menu:saveas', () => save(true));
-  window.api.onMenu('menu:merge', mergePdfs);
+  window.api.onMenu('menu:merge', openMergeDialog);
 
   wireSignatureModal();
   switchPanel('recent');
@@ -1407,7 +1852,10 @@ setStatus('Ready');
 
 // Attached only under --selftest so release builds expose no internals.
 function enableTestHooks() {
-  window.__quickpdf = { state, buildPdfBytes, loadPdf, structureChanged, deleteCurrentPage };
+  window.__quickpdf = { state, buildPdfBytes, loadPdf, structureChanged, deleteCurrentPage,
+    openMergeDialog, renderMergeList, runMerge, mergeQueueRef: () => mergeQueue,
+    runSearchProxy: runSearch, gotoMatch, setToolProxy: setTool,
+    searchStateRef: () => searchState };
 }
 
 // Exercises all three save paths against the loaded document. Run with --selftest.
