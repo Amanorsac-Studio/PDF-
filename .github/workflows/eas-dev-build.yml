@@ -1,0 +1,51 @@
+name: EazyScanner - Development build
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Which platform to build a dev client for'
+        required: true
+        default: 'ios'
+        type: choice
+        options: [ios, android]
+
+defaults:
+  run:
+    working-directory: mobile
+
+jobs:
+  dev-build:
+    name: Build development client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup EAS
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Verify EXPO_TOKEN is present
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "::error::Missing required secret: EXPO_TOKEN (expo.dev account -> Settings -> Access Tokens)"
+            exit 1
+          fi
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+
+      - name: EAS build (development client)
+        run: eas build --platform "${{ inputs.platform }}" --profile development --non-interactive
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
