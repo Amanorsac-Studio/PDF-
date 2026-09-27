@@ -134,6 +134,27 @@ ipcMain.handle('dialog:openImage', async () => {
   return { filePath, fmt, dataB64: fs.readFileSync(filePath).toString('base64') };
 });
 
+const { buildDocx, buildRtf, buildTxt } = require('./doc-writers');
+
+ipcMain.handle('doc:export', async (_evt, { format, blocks, suggestedName, title }) => {
+  const spec = {
+    docx: { ext: 'docx', name: 'Word Document', build: buildDocx },
+    rtf: { ext: 'rtf', name: 'Rich Text Format', build: buildRtf },
+    txt: { ext: 'txt', name: 'Plain Text', build: buildTxt }
+  }[format];
+  if (!spec) throw new Error(`Unknown export format: ${format}`);
+
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: `Export as ${spec.name}`,
+    defaultPath: suggestedName,
+    filters: [{ name: spec.name, extensions: [spec.ext] }]
+  });
+  if (result.canceled || !result.filePath) return null;
+
+  fs.writeFileSync(result.filePath, spec.build(blocks, title));
+  return result.filePath;
+});
+
 ipcMain.handle('dialog:chooseFolder', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Choose output folder',

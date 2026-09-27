@@ -1903,6 +1903,146 @@ async function exportPagesAsImages() {
   }
 }
 
+// ---------------- Text export (Word / RTF / plain text) ----------------
+
+// PDFs store positioned glyph runs, not paragraphs. Reassemble lines by
+// vertical position, then group lines into paragraphs by the gap between them.
+// Layout beyond that — columns, tables, figures — is not recoverable this way.
+async function extractTextBlocks() {
+  const blocks = [];
+  const task = pdfjsLib.getDocument({
+    data: state.originalBytes.slice(0),
+    ...(state.password ? { password: state.password } : {})
+  });
+  const doc = await task.promise;
+
+  try {
+    const sizes = [];
+
+    for (let i = 0; i < state.pages.length; i++) {
+      const page = await doc.getPage(state.pages[i].srcIndex + 1);
+      const content = await page.getTextContent();
+
+      // Collect positioned runs.
+      const runs = content.items
+        .filter(it => it.str && it.str.trim())
+        .map(it => ({
+          text: it.str,
+          x: it.transform[4],
+          y: it.transform[5],
+          h: Math.abs(it.transform[3]) || it.height || 11,
+          w: it.width || 0,
+          bold: /bold|black|heavy|semibold/i.test(it.fontName || '')
+        }));
+
+      if (!runs.length) {
+        if (i < state.pages.length - 1) blocks.push({ type: 'pagebreak' });
+        continue;
+      }
+
+      // Group into lines: same baseline within half a line height.
+      runs.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+      const lines = [];
+      for (const r of runs) {
+        const line = lines[lines.length - 1];
+        if (line && Math.abs(line.y - r.y) <= Math.max(2, r.h * 0.5)) {
+          line.runs.push(r);
+          line.y = (line.y + r.y) / 2;
+        } else {
+          lines.push({ y: r.y, runs: [r] });
+        }
+      }
+
+      const assembled = lines.map((line) => {
+        line.runs.sort((a, b) => a.x - b.x);
+        let text = '';
+        let prev = null;
+        for (const r of line.runs) {
+          if (prev) {
+            const gap = r.x - (prev.x + prev.w);
+            // A gap wider than a space means separate words, not a kerning run.
+            if (gap > Math.max(1, prev.h * 0.22) && !/\s$/.test(text) && !/^\s/.test(r.text)) {
+              text += ' ';
+            }
+          }
+          text += r.text;
+          prev = r;
+        }
+        const h = Math.max(...line.runs.map(r => r.h));
+        sizes.push(h);
+        return {
+          text: text.replace(/\s+/g, ' ').trim(),
+          y: line.y,
+          size: h,
+          bold: line.runs.every(r => r.bold)
+        };
+      }).filter(l => l.text);
+
+      // Merge lines into paragraphs; a large vertical gap or a size change starts a new one.
+      let para = null;
+      for (let n = 0; n < assembled.length; n++) {
+        const line = assembled[n];
+        const prev = assembled[n - 1];
+        const gap = prev ? prev.y - line.y : 0;
+        const newPara = !para ||
+          gap > line.size * 1.8 ||
+          Math.abs(line.size - para.size) > 1.5 ||
+          line.bold !== para.bold ||
+          /[.:;?!]$/.test(para.text) && gap > line.size * 1.25;
+
+        if (newPara) {
+          para = { text: line.text, size: line.size, bold: line.bold, page: i };
+          blocks.push(para);
+        } else {
+          // Rejoin a word split across a line break.
+          if (/[a-z]-$/.test(para.text)) para.text = para.text.slice(0, -1) + line.text;
+          else para.text += ' ' + line.text;
+        }
+      }
+
+      if (i < state.pages.length - 1) blocks.push({ type: 'pagebreak' });
+    }
+
+    // Anything clearly larger than the body text reads as a heading.
+    const body = sizes.length
+      ? sizes.slice().sort((a, b) => a - b)[Math.floor(sizes.length / 2)]
+      : 11;
+    for (const b of blocks) {
+      if (b.type === 'pagebreak') continue;
+      b.heading = b.size > body * 1.35 && b.text.length < 120;
+      b.size = Math.max(8, Math.min(28, Math.round(b.size)));
+    }
+
+    return { blocks, bodySize: body };
+  } finally {
+    await doc.destroy();
+  }
+}
+
+async function exportAsText(format) {
+  if (!state.pages.length) return;
+  setStatus('Extracting text…');
+  try {
+    const { blocks } = await extractTextBlocks();
+    const words = blocks.reduce(
+      (n, b) => n + (b.type === 'pagebreak' ? 0 : b.text.split(/\s+/).length), 0);
+
+    if (!words) {
+      setStatus('No extractable text — this PDF is probably scanned images (OCR is not supported)');
+      return;
+    }
+
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.exportDoc(format, blocks, `${base}.${format}`, base);
+    setStatus(saved
+      ? `Exported ${words} words to ${basename(saved)} — text and headings only, original layout not preserved`
+      : '');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Export failed: ${err.message}`);
+  }
+}
+
 // ---------------- Watermark ----------------
 
 function addWatermark() {
@@ -1927,7 +2067,8 @@ function updateToolbar() {
   const has = state.pages.length > 0;
   ['btn-save', 'btn-export', 'btn-rotate-l', 'btn-rotate-r', 'btn-page-up', 'btn-page-down',
    'btn-delete-page', 'btn-watermark', 'btn-sign2', 'btn-insert-blank', 'btn-extract',
-   'btn-split', 'btn-insert-pdf', 'btn-export-images']
+   'btn-split', 'btn-insert-pdf', 'btn-export-images',
+   'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
@@ -1948,7 +2089,7 @@ function setTool(tool) {
 
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
-  ['home', 'organize', 'form', 'tools'].forEach(n =>
+  ['home', 'organize', 'convert', 'form', 'tools'].forEach(n =>
     $(`ribbon-${n}`).classList.toggle('hidden', n !== name));
 }
 
@@ -2038,6 +2179,10 @@ function wireUp() {
   $('btn-split').addEventListener('click', splitIntoFiles);
   $('btn-insert-pdf').addEventListener('click', insertPagesFromFile);
   $('btn-export-images').addEventListener('click', exportPagesAsImages);
+  $('btn-to-word').addEventListener('click', () => exportAsText('docx'));
+  $('btn-to-rtf').addEventListener('click', () => exportAsText('rtf'));
+  $('btn-to-txt').addEventListener('click', () => exportAsText('txt'));
+  $('btn-to-images').addEventListener('click', exportPagesAsImages);
 
   // theme
   const applyTheme = (dark) => {
@@ -2127,6 +2272,7 @@ function enableTestHooks() {
     runSearchProxy: runSearch, gotoMatch, setToolProxy: setTool,
     searchStateRef: () => searchState,
     pdfjsRef: () => pdfjsLib,
+    extractTextBlocks, exportAsText,
     parsePageRange, extractPages, splitIntoFiles, insertPagesFromFile,
     insertBlankPage, exportPagesAsImages };
 }
