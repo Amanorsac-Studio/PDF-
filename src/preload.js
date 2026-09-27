@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('api', {
   readFile: (filePath) => ipcRenderer.invoke('file:read', filePath),
   openImage: () => ipcRenderer.invoke('dialog:openImage'),
   statFile: (filePath) => ipcRenderer.invoke('file:stat', filePath),
+  chooseFolder: () => ipcRenderer.invoke('dialog:chooseFolder'),
+  writeMany: (dir, files) => ipcRenderer.invoke('file:writeMany', { dir, files }),
   onMenu: (channel, cb) => {
     const valid = ['menu:open', 'menu:save', 'menu:saveas', 'menu:merge'];
     if (valid.includes(channel)) ipcRenderer.on(channel, cb);

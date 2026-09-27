@@ -1639,6 +1639,270 @@ async function runMerge() {
   }
 }
 
+// ---------------- Document operations ----------------
+
+// "1-3, 5, 8-" -> zero-based page indices, clamped to the document.
+function parsePageRange(input, total) {
+  const out = [];
+  const seen = new Set();
+  for (const chunk of String(input).split(',')) {
+    const part = chunk.trim();
+    if (!part) continue;
+    const m = part.match(/^(\d+)?\s*(-)?\s*(\d+)?$/);
+    if (!m) throw new Error(`Cannot read "${part}"`);
+    const [, a, dash, b] = m;
+    let from, to;
+    if (dash) {
+      from = a ? parseInt(a, 10) : 1;
+      to = b ? parseInt(b, 10) : total;
+    } else {
+      if (!a) throw new Error(`Cannot read "${part}"`);
+      from = to = parseInt(a, 10);
+    }
+    if (from > to) [from, to] = [to, from];
+    for (let n = from; n <= to; n++) {
+      if (n >= 1 && n <= total && !seen.has(n)) { seen.add(n); out.push(n - 1); }
+    }
+  }
+  if (!out.length) throw new Error('That range selects no pages');
+  return out;
+}
+
+// Small reusable prompt for page ranges and similar one-field asks.
+function askRange({ title, note, value = '', placeholder = 'e.g. 1-3, 5, 8-', okLabel = 'OK' }) {
+  return new Promise((resolve) => {
+    const modal = $('range-modal');
+    $('range-title').textContent = title;
+    $('range-note').textContent = note;
+    $('range-ok').textContent = okLabel;
+    const input = $('range-input');
+    input.value = value;
+    input.placeholder = placeholder;
+    $('range-error').classList.add('hidden');
+    modal.classList.remove('hidden');
+    setTimeout(() => { input.focus(); input.select(); }, 0);
+
+    const done = (v) => {
+      modal.classList.add('hidden');
+      $('range-ok').removeEventListener('click', ok);
+      $('range-cancel').removeEventListener('click', cancel);
+      input.removeEventListener('keydown', key);
+      resolve(v);
+    };
+    const ok = () => done(input.value.trim());
+    const cancel = () => done(null);
+    const key = (e) => {
+      if (e.key === 'Enter') ok();
+      if (e.key === 'Escape') cancel();
+      e.stopPropagation();
+    };
+    $('range-ok').addEventListener('click', ok);
+    $('range-cancel').addEventListener('click', cancel);
+    input.addEventListener('keydown', key);
+  });
+}
+
+// Builds a document from the current page order, optionally a subset.
+async function buildSubsetPdf(indices) {
+  const src = await PDFDocument.load(state.originalBytes, {
+    ignoreEncryption: true,
+    ...(state.password ? { password: state.password } : {})
+  });
+  if (state.formFields.length) {
+    try { const f = src.getForm(); f.updateFieldAppearances(); f.flatten(); } catch { /* no form */ }
+  }
+  const out = await PDFDocument.create();
+  const srcIndices = indices.map(i => state.pages[i].srcIndex);
+  const copied = await out.copyPages(src, srcIndices);
+  copied.forEach((pg, n) => {
+    out.addPage(pg);
+    const rot = state.pages[indices[n]].extraRotation;
+    if (rot) pg.setRotation(degrees(((pg.getRotation().angle || 0) + rot) % 360));
+  });
+  stampMetadata(out);
+  return out.save();
+}
+
+async function extractPages() {
+  if (!state.pages.length) return;
+  const answer = await askRange({
+    title: 'Extract pages',
+    note: `Which pages should go into the new document? 1–${state.pages.length}.`,
+    value: `${state.currentPage + 1}`,
+    okLabel: 'Extract'
+  });
+  if (answer === null) return;
+  try {
+    const indices = parsePageRange(answer, state.pages.length);
+    setStatus(`Extracting ${indices.length} page${indices.length === 1 ? '' : 's'}…`);
+    const bytes = await buildSubsetPdf(indices);
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfAs(`${base}-pages.pdf`, bytes);
+    setStatus(saved ? `Extracted ${indices.length} pages to ${basename(saved)}` : '');
+  } catch (err) {
+    setStatus(`Extract failed: ${err.message}`);
+  }
+}
+
+async function splitIntoFiles() {
+  if (state.pages.length < 2) { setStatus('Need at least 2 pages to split'); return; }
+  const answer = await askRange({
+    title: 'Split into separate files',
+    note: 'Enter a page count per file (e.g. 1 for one file per page), or a split point like "after 3".',
+    value: '1',
+    placeholder: '1',
+    okLabel: 'Split'
+  });
+  if (answer === null) return;
+
+  const per = parseInt(answer, 10);
+  if (isNaN(per) || per < 1) { setStatus('Enter a whole number of pages per file'); return; }
+
+  const dir = await window.api.chooseFolder();
+  if (!dir) return;
+
+  try {
+    setStatus('Splitting…');
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const files = [];
+    for (let start = 0; start < state.pages.length; start += per) {
+      const indices = [];
+      for (let i = start; i < Math.min(start + per, state.pages.length); i++) indices.push(i);
+      const bytes = await buildSubsetPdf(indices);
+      const label = indices.length === 1
+        ? `${indices[0] + 1}`
+        : `${indices[0] + 1}-${indices[indices.length - 1] + 1}`;
+      files.push({ name: `${base}-p${label}.pdf`, bytes });
+    }
+    const written = await window.api.writeMany(dir, files);
+    setStatus(`Split into ${written.length} files in ${dir}`);
+  } catch (err) {
+    setStatus(`Split failed: ${err.message}`);
+  }
+}
+
+async function insertPagesFromFile() {
+  if (!state.pages.length) return;
+  const picked = await window.api.openMultiplePdfs();
+  if (!picked || !picked.length) return;
+  const src = picked[0];
+
+  try {
+    const info = await describePdf(src.data);
+    const answer = await askRange({
+      title: `Insert from ${basename(src.filePath)}`,
+      note: `Which of its ${info.pages} pages? They are inserted after page ${state.currentPage + 1}.`,
+      value: `1-${info.pages}`,
+      okLabel: 'Insert'
+    });
+    if (answer === null) return;
+    const wanted = parsePageRange(answer, info.pages);
+
+    setStatus('Inserting pages…');
+
+    // Merge the incoming pages into the working document, then reload it so
+    // every downstream feature keeps treating state.originalBytes as truth.
+    const current = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    const incoming = await PDFDocument.load(src.data, { ignoreEncryption: true });
+    if (info.fields) {
+      try { const f = incoming.getForm(); f.updateFieldAppearances(); f.flatten(); } catch { /* none */ }
+    }
+    const copied = await current.copyPages(incoming, wanted);
+    const at = state.pages[state.currentPage].srcIndex + 1;
+    copied.forEach((pg, n) => current.insertPage(at + n, pg));
+
+    const bytes = await current.save();
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const keepPath = state.filePath;
+    await loadPdf(keepPath, buf);
+    markDirty();
+    setCurrentPage(Math.min(at, state.pages.length - 1));
+    setStatus(`Inserted ${wanted.length} page${wanted.length === 1 ? '' : 's'} — unsaved`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Insert failed: ${err.message}`);
+  }
+}
+
+async function insertBlankPage() {
+  if (!state.pages.length) return;
+  try {
+    const doc = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    const at = state.pages[state.currentPage].srcIndex + 1;
+    const ref = doc.getPage(state.pages[state.currentPage].srcIndex);
+    const { width, height } = ref.getSize();
+    doc.insertPage(at, [width, height]);
+    const bytes = await doc.save();
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await loadPdf(state.filePath, buf);
+    markDirty();
+    setCurrentPage(Math.min(at, state.pages.length - 1));
+    setStatus('Blank page inserted — unsaved');
+  } catch (err) {
+    setStatus(`Could not insert page: ${err.message}`);
+  }
+}
+
+async function exportPagesAsImages() {
+  if (!state.pages.length) return;
+  const answer = await askRange({
+    title: 'Export pages as images',
+    note: `Which pages? 1–${state.pages.length}. Saved as PNG at roughly 150 dpi.`,
+    value: `1-${state.pages.length}`,
+    okLabel: 'Export'
+  });
+  if (answer === null) return;
+
+  const dir = await window.api.chooseFolder();
+  if (!dir) return;
+
+  try {
+    const indices = parsePageRange(answer, state.pages.length);
+    setStatus(`Rendering ${indices.length} image${indices.length === 1 ? '' : 's'}…`);
+
+    // Render from a private document instance so the on-screen pages are untouched.
+    const task = pdfjsLib.getDocument({
+      data: state.originalBytes.slice(0),
+      ...(state.password ? { password: state.password } : {})
+    });
+    const doc = await task.promise;
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const files = [];
+    try {
+      for (const i of indices) {
+        const entry = state.pages[i];
+        const page = await doc.getPage(entry.srcIndex + 1);
+        const viewport = page.getViewport({
+          scale: 150 / 72,
+          rotation: (page.rotate + entry.extraRotation) % 360
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+        // toBlob keeps this binary; base64 plus a number array would be
+        // megabytes of JS values crossing the IPC bridge per page.
+        const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        files.push({ name: `${base}-p${i + 1}.png`, bytes });
+      }
+    } finally {
+      await doc.destroy();
+    }
+    const written = await window.api.writeMany(dir, files);
+    setStatus(`Exported ${written.length} images to ${dir}`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Image export failed: ${err.message}`);
+  }
+}
+
 // ---------------- Watermark ----------------
 
 function addWatermark() {
@@ -1662,7 +1926,8 @@ function removeWatermark() {
 function updateToolbar() {
   const has = state.pages.length > 0;
   ['btn-save', 'btn-export', 'btn-rotate-l', 'btn-rotate-r', 'btn-page-up', 'btn-page-down',
-   'btn-delete-page', 'btn-watermark', 'btn-sign2']
+   'btn-delete-page', 'btn-watermark', 'btn-sign2', 'btn-insert-blank', 'btn-extract',
+   'btn-split', 'btn-insert-pdf', 'btn-export-images']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
@@ -1768,6 +2033,11 @@ function wireUp() {
   $('btn-page-up').addEventListener('click', () => moveCurrentPage(-1));
   $('btn-page-down').addEventListener('click', () => moveCurrentPage(1));
   $('btn-delete-page').addEventListener('click', deleteCurrentPage);
+  $('btn-insert-blank').addEventListener('click', insertBlankPage);
+  $('btn-extract').addEventListener('click', extractPages);
+  $('btn-split').addEventListener('click', splitIntoFiles);
+  $('btn-insert-pdf').addEventListener('click', insertPagesFromFile);
+  $('btn-export-images').addEventListener('click', exportPagesAsImages);
 
   // theme
   const applyTheme = (dark) => {
@@ -1855,7 +2125,10 @@ function enableTestHooks() {
   window.__quickpdf = { state, buildPdfBytes, loadPdf, structureChanged, deleteCurrentPage,
     openMergeDialog, renderMergeList, runMerge, mergeQueueRef: () => mergeQueue,
     runSearchProxy: runSearch, gotoMatch, setToolProxy: setTool,
-    searchStateRef: () => searchState };
+    searchStateRef: () => searchState,
+    pdfjsRef: () => pdfjsLib,
+    parsePageRange, extractPages, splitIntoFiles, insertPagesFromFile,
+    insertBlankPage, exportPagesAsImages };
 }
 
 // Exercises all three save paths against the loaded document. Run with --selftest.

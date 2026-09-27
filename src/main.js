@@ -16,7 +16,11 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: false,
+      // Page rendering is driven by requestAnimationFrame, which Chromium stops
+      // servicing for occluded windows. Without this, exporting images or saving
+      // an encrypted file stalls as soon as the user switches to another app.
+      backgroundThrottling: false
     }
   });
 
@@ -128,6 +132,26 @@ ipcMain.handle('dialog:openImage', async () => {
   const filePath = result.filePaths[0];
   const fmt = filePath.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
   return { filePath, fmt, dataB64: fs.readFileSync(filePath).toString('base64') };
+});
+
+ipcMain.handle('dialog:chooseFolder', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose output folder',
+    properties: ['openDirectory', 'createDirectory']
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return result.filePaths[0];
+});
+
+// Writes several generated files (split pages, page images) in one go.
+ipcMain.handle('file:writeMany', async (_evt, { dir, files }) => {
+  const written = [];
+  for (const f of files) {
+    const target = path.join(dir, f.name);
+    fs.writeFileSync(target, Buffer.from(f.bytes));
+    written.push(target);
+  }
+  return written;
 });
 
 ipcMain.handle('file:stat', async (_evt, filePath) => {
