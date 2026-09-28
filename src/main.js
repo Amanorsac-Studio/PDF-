@@ -136,6 +136,28 @@ ipcMain.handle('dialog:openImage', async () => {
 
 const { buildDocx, buildRtf, buildTxt } = require('./doc-writers');
 
+// pdf-lib cannot write encrypted files, so the protected copy is produced by a
+// fork that can. It runs here rather than in the renderer so the ordinary save
+// paths keep using the library they were built and verified against.
+ipcMain.handle('dialog:savePdfProtected', async (_evt, { suggestedName, bytes, password }) => {
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save password-protected copy',
+    defaultPath: suggestedName,
+    filters: [{ name: 'PDF Documents', extensions: ['pdf'] }]
+  });
+  if (result.canceled || !result.filePath) return null;
+
+  const { PDFDocument } = require('@cantoo/pdf-lib');
+  const doc = await PDFDocument.load(Buffer.from(bytes), { ignoreEncryption: true });
+  doc.encrypt({
+    userPassword: password,
+    ownerPassword: password,
+    permissions: { printing: 'highResolution' }
+  });
+  fs.writeFileSync(result.filePath, Buffer.from(await doc.save()));
+  return result.filePath;
+});
+
 ipcMain.handle('doc:export', async (_evt, { format, blocks, suggestedName, title }) => {
   const spec = {
     docx: { ext: 'docx', name: 'Word Document', build: buildDocx },

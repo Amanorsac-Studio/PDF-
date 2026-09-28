@@ -17,6 +17,7 @@
     "electron-builder": "^25.1.8"
   },
   "dependencies": {
+    "@cantoo/pdf-lib": "^2.11.1",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^4.8.69"
   },

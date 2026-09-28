@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('api', {
   openImage: () => ipcRenderer.invoke('dialog:openImage'),
   statFile: (filePath) => ipcRenderer.invoke('file:stat', filePath),
   chooseFolder: () => ipcRenderer.invoke('dialog:chooseFolder'),
+  savePdfProtected: (suggestedName, bytes, password) =>
+    ipcRenderer.invoke('dialog:savePdfProtected', { suggestedName, bytes, password }),
   exportDoc: (format, blocks, suggestedName, title) =>
     ipcRenderer.invoke('doc:export', { format, blocks, suggestedName, title }),
   writeMany: (dir, files) => ipcRenderer.invoke('file:writeMany', { dir, files }),

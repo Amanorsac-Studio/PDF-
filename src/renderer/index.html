@@ -16,6 +16,7 @@
       <button class="tab" data-tab="organize">Organize</button>
       <button class="tab" data-tab="convert">Convert</button>
       <button class="tab" data-tab="form">Form</button>
+      <button class="tab" data-tab="protect">Protect</button>
       <button class="tab" data-tab="tools">Tools</button>
     </nav>
     <div class="topbar-right">
@@ -81,6 +82,18 @@
         <input type="checkbox" id="chk-flatten" /> Flatten on save
       </label>
       <span id="form-info" class="rlabel"></span>
+    </div>
+
+    <div class="ribbon-row hidden" id="ribbon-protect">
+      <button id="tool-redact" class="rtool tool" title="Drag over content to mark it for removal" disabled><span class="ri">⬛</span> Mark Redaction</button>
+      <button id="btn-apply-redactions" class="rtool" disabled><span class="ri">🚫</span> Apply Redactions…</button>
+      <div class="ribbon-sep"></div>
+      <button id="btn-protect" class="rtool" disabled><span class="ri">🔒</span> Password Protect…</button>
+      <div class="ribbon-sep"></div>
+      <button id="btn-bates" class="rtool" disabled><span class="ri">#️⃣</span> Bates Numbering…</button>
+      <button id="btn-header" class="rtool" disabled><span class="ri">⬆</span> Header…</button>
+      <button id="btn-footer" class="rtool" disabled><span class="ri">⬇</span> Footer…</button>
+      <span id="protect-info" class="rlabel"></span>
     </div>
 
     <div class="ribbon-row hidden" id="ribbon-tools">
@@ -175,6 +188,35 @@
         <button class="rp-btn" id="rp-merge">🧩 Merge PDFs</button>
       </div>
     </aside>
+  </div>
+
+  <!-- Confirm modal -->
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-box" style="width:440px">
+      <div class="modal-title" id="confirm-title">Confirm</div>
+      <p class="modal-note" id="confirm-body"></p>
+      <div class="modal-actions">
+        <div style="flex:1"></div>
+        <button id="confirm-cancel" class="btn-secondary">Cancel</button>
+        <button id="confirm-ok" class="btn-primary">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Set password modal -->
+  <div id="setpw-modal" class="modal hidden">
+    <div class="modal-box" style="width:420px">
+      <div class="modal-title" id="setpw-title">Protect with a password</div>
+      <p class="modal-note" id="setpw-note"></p>
+      <input type="password" id="setpw-input" class="modal-input" placeholder="Password" />
+      <input type="password" id="setpw-confirm" class="modal-input" placeholder="Confirm password" style="margin-top:8px" />
+      <p id="setpw-error" class="modal-note hidden" style="color:var(--danger)"></p>
+      <div class="modal-actions">
+        <div style="flex:1"></div>
+        <button id="setpw-cancel" class="btn-secondary">Cancel</button>
+        <button id="setpw-ok" class="btn-primary">Save protected copy</button>
+      </div>
+    </div>
   </div>
 
   <!-- Page range modal -->

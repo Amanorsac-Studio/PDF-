@@ -29,6 +29,9 @@ const state = {
   docFlags: { encrypted: false, hasXfa: false, hasSignatures: false, pdfLibUsable: true },
   originalOrder: [],     // srcIndex order at load time, to detect structure changes
   watermark: null,       // { text }
+  header: null,          // { left, center, right, size }
+  footer: null,
+  bates: null,           // { prefix, start, digits, align, position, size }
   currentPage: 0,
   zoom: 1.0,
   tool: 'select',
@@ -827,6 +830,17 @@ function drawAnnotations(pageIdx, temp = null) {
         ctx.ellipse(b.x + b.w / 2, b.y + b.h / 2, b.w / 2, b.h / 2, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
+    } else if (a.type === 'redact') {
+      const b = annoBBoxView(view, a);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      // Dashed outline marks it as pending until the redaction is applied.
+      ctx.strokeStyle = '#e03131';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+      ctx.setLineDash([]);
     } else if (a.type === 'image') {
       const b = annoBBoxView(view, a);
       let img = imageCache.get(a);
@@ -880,6 +894,24 @@ function drawAnnotations(pageIdx, temp = null) {
     ctx.font = `${48 * state.zoom}px Helvetica, Arial, sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillText(state.watermark.text, 0, 0);
+    ctx.restore();
+  }
+
+  // Header / footer / Bates preview, positioned in PDF space then mapped over.
+  if (state.header || state.footer || state.bates) {
+    const [pw, ph] = [view.viewport.width / state.zoom, view.viewport.height / state.zoom];
+    const measure = (text, size) => {
+      ctx.font = `${size}px Helvetica, Arial, sans-serif`;
+      return ctx.measureText(text).width;
+    };
+    ctx.save();
+    ctx.fillStyle = '#333';
+    ctx.globalAlpha = 1;
+    for (const st of stampsForPage(pageIdx, pw, ph, measure)) {
+      const p = toView({ x: st.x, y: st.y });
+      ctx.font = `${st.size * state.zoom}px Helvetica, Arial, sans-serif`;
+      ctx.fillText(st.text, p.x, p.y);
+    }
     ctx.restore();
   }
 
@@ -1272,7 +1304,7 @@ function applyFormValues(doc) {
   }
 }
 
-async function drawAnnotationsOnPage(doc, page, entry, font) {
+async function drawAnnotationsOnPage(doc, page, entry, font, pageIdx = 0) {
   for (const a of entry.annotations) {
     const c = a.color ? hexToRgb(a.color) : { r: 0, g: 0, b: 0 };
     const color = rgb(c.r / 255, c.g / 255, c.b / 255);
@@ -1292,6 +1324,14 @@ async function drawAnnotationsOnPage(doc, page, entry, font) {
         x: (a.x1 + a.x2) / 2, y: (a.y1 + a.y2) / 2,
         xScale: Math.abs(a.x2 - a.x1) / 2, yScale: Math.abs(a.y2 - a.y1) / 2,
         borderColor: color, borderWidth: a.width
+      });
+    } else if (a.type === 'redact') {
+      // Cosmetic only on this path: the text underneath is still in the file.
+      // Apply Redactions is what actually removes it.
+      page.drawRectangle({
+        x: Math.min(a.x1, a.x2), y: Math.min(a.y1, a.y2),
+        width: Math.abs(a.x2 - a.x1), height: Math.abs(a.y2 - a.y1),
+        color: rgb(0, 0, 0)
       });
     } else if (a.type === 'image') {
       try {
@@ -1320,6 +1360,16 @@ async function drawAnnotationsOnPage(doc, page, entry, font) {
       opacity: 0.14, rotate: degrees(45)
     });
   }
+
+  if (state.header || state.footer || state.bates) {
+    const { width: pw, height: ph } = page.getSize();
+    const measure = (text, size) => font.widthOfTextAtSize(sanitize(text), size);
+    for (const st of stampsForPage(pageIdx, pw, ph, measure)) {
+      page.drawText(sanitize(st.text), {
+        x: st.x, y: st.y, size: st.size, font, color: rgb(0.2, 0.2, 0.2)
+      });
+    }
+  }
 }
 
 /**
@@ -1344,7 +1394,7 @@ async function buildInPlace() {
     if (entry.extraRotation) {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
-    await drawAnnotationsOnPage(doc, page, entry, font);
+    await drawAnnotationsOnPage(doc, page, entry, font, i);
   }
 
   if (state.flattenForms && state.formFields.length) {
@@ -1391,7 +1441,7 @@ async function buildRasterized() {
     const unscaled = page.getViewport({ scale: 1, rotation: (page.rotate + entry.extraRotation) % 360 });
     const outPage = outDoc.addPage([unscaled.width, unscaled.height]);
     outPage.drawImage(img, { x: 0, y: 0, width: unscaled.width, height: unscaled.height });
-    await drawAnnotationsOnPage(outDoc, outPage, entry, font);
+    await drawAnnotationsOnPage(outDoc, outPage, entry, font, i);
   }
   } finally {
     await doc.destroy();
@@ -1425,7 +1475,7 @@ async function buildRebuilt() {
     if (entry.extraRotation) {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
-    await drawAnnotationsOnPage(outDoc, page, entry, font);
+    await drawAnnotationsOnPage(outDoc, page, entry, font, i);
   }
   stampMetadata(outDoc);
   return outDoc.save();
@@ -1439,6 +1489,18 @@ async function buildPdfBytes() {
 
 async function save(as = false) {
   if (!state.originalBytes) return;
+
+  // A normal save paints black boxes over the text; it does not remove it.
+  if (hasRedactions()) {
+    const go = await confirmModal({
+      title: 'Redaction marks are not applied',
+      body: 'This save draws black boxes over the marked areas, but the text underneath stays in the file and can still be extracted. ' +
+            'Use “Apply Redactions” in the Protect tab to remove it permanently.',
+      okLabel: 'Save anyway'
+    });
+    if (!go) return;
+  }
+
   setStatus('Saving…');
   try {
     const { bytes, mode } = await buildPdfBytes();
@@ -2043,6 +2105,300 @@ async function exportAsText(format) {
   }
 }
 
+// ---------------- Headers, footers and Bates numbering ----------------
+
+// Tokens resolved per page when the stamp is drawn.
+function resolveStampText(tpl, pageIdx) {
+  return String(tpl)
+    .replace(/\{page\}/gi, String(pageIdx + 1))
+    .replace(/\{pages\}/gi, String(state.pages.length))
+    .replace(/\{date\}/gi, new Date().toLocaleDateString())
+    .replace(/\{filename\}/gi, basename(state.filePath) || 'untitled.pdf');
+}
+
+function batesLabel(pageIdx) {
+  const b = state.bates;
+  if (!b) return '';
+  const n = b.start + pageIdx;
+  return `${b.prefix || ''}${String(n).padStart(b.digits || 6, '0')}${b.suffix || ''}`;
+}
+
+// Every stamp this page carries, as {text, x, y, size} in PDF user space.
+function stampsForPage(pageIdx, pageWidth, pageHeight, measure) {
+  const out = [];
+  const margin = 36;
+  const place = (text, align, y, size) => {
+    if (!text) return;
+    const w = measure(text, size);
+    const x = align === 'left' ? margin
+      : align === 'right' ? pageWidth - margin - w
+      : (pageWidth - w) / 2;
+    out.push({ text, x, y, size });
+  };
+
+  if (state.header) {
+    const size = state.header.size || 9;
+    for (const align of ['left', 'center', 'right']) {
+      place(resolveStampText(state.header[align] || '', pageIdx), align,
+        pageHeight - margin + size * 0.2, size);
+    }
+  }
+  if (state.footer) {
+    const size = state.footer.size || 9;
+    for (const align of ['left', 'center', 'right']) {
+      place(resolveStampText(state.footer[align] || '', pageIdx), align,
+        margin - size * 1.2, size);
+    }
+  }
+  if (state.bates) {
+    const size = state.bates.size || 9;
+    const y = state.bates.position === 'top' ? pageHeight - margin + size * 0.2 : margin - size * 1.2;
+    place(batesLabel(pageIdx), state.bates.align || 'right', y, size);
+  }
+  return out;
+}
+
+async function configureHeaderFooter(which) {
+  if (!state.pages.length) return;
+  const existing = which === 'header' ? state.header : state.footer;
+  const answer = await askRange({
+    title: which === 'header' ? 'Header' : 'Footer',
+    note: 'Enter left | centre | right, separated by "|". Tokens: {page} {pages} {date} {filename}. Leave empty to remove.',
+    value: existing ? [existing.left || '', existing.center || '', existing.right || ''].join(' | ') : '',
+    placeholder: '{filename} | | Page {page} of {pages}',
+    okLabel: 'Apply'
+  });
+  if (answer === null) return;
+
+  if (!answer.trim()) {
+    if (which === 'header') state.header = null; else state.footer = null;
+  } else {
+    const [left = '', center = '', right = ''] = answer.split('|').map(s => s.trim());
+    const cfg = { left, center, right, size: 9 };
+    if (which === 'header') state.header = cfg; else state.footer = cfg;
+  }
+  markDirty();
+  redrawAllAnnotations();
+  updateToolbar();
+  setStatus(`${which === 'header' ? 'Header' : 'Footer'} ${answer.trim() ? 'applied' : 'removed'}`);
+}
+
+async function configureBates() {
+  if (!state.pages.length) return;
+  const b = state.bates;
+  const answer = await askRange({
+    title: 'Bates numbering',
+    note: 'Enter prefix, start number, digits (comma separated). Example: ABC-, 1, 6. Leave empty to remove.',
+    value: b ? `${b.prefix || ''}, ${b.start}, ${b.digits}` : 'ABC-, 1, 6',
+    placeholder: 'ABC-, 1, 6',
+    okLabel: 'Apply'
+  });
+  if (answer === null) return;
+
+  if (!answer.trim()) {
+    state.bates = null;
+  } else {
+    const [prefix = '', start = '1', digits = '6'] = answer.split(',').map(s => s.trim());
+    const s = parseInt(start, 10);
+    const d = parseInt(digits, 10);
+    if (isNaN(s) || isNaN(d) || d < 1 || d > 12) {
+      setStatus('Bates: start must be a number and digits between 1 and 12');
+      return;
+    }
+    state.bates = { prefix, start: s, digits: d, align: 'right', position: 'bottom', size: 9 };
+  }
+  markDirty();
+  redrawAllAnnotations();
+  updateToolbar();
+  setStatus(state.bates
+    ? `Bates numbering from ${batesLabel(0)} to ${batesLabel(state.pages.length - 1)}`
+    : 'Bates numbering removed');
+}
+
+// ---------------- Redaction ----------------
+
+function hasRedactions() {
+  return state.pages.some(p => p.annotations.some(a => a.type === 'redact'));
+}
+
+function redactedPageIndices() {
+  const out = [];
+  state.pages.forEach((p, i) => {
+    if (p.annotations.some(a => a.type === 'redact')) out.push(i);
+  });
+  return out;
+}
+
+// Covering text with a black box leaves the text in the file. The only way to
+// be sure it is gone is to discard the page's real content: each redacted page
+// is re-rendered to an image with the boxes burned in, and that image replaces
+// the page. Redacted pages therefore stop being searchable text.
+async function applyRedactionsAndSave() {
+  if (!state.pages.length) return;
+  const pages = redactedPageIndices();
+  if (!pages.length) { setStatus('Nothing marked for redaction'); return; }
+
+  const ok = await confirmModal({
+    title: 'Apply redactions',
+    body: `${pages.length} page${pages.length === 1 ? '' : 's'} will be replaced by a flattened image with the marked areas blacked out. ` +
+          'The text underneath is permanently removed, and those pages stop being selectable text. This cannot be undone in the saved file.',
+    okLabel: 'Apply and save a copy'
+  });
+  if (!ok) return;
+
+  setStatus('Applying redactions…');
+  try {
+    const srcDoc = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    if (state.formFields.length) {
+      try { const f = srcDoc.getForm(); f.updateFieldAppearances(); f.flatten(); } catch { /* none */ }
+    }
+
+    const out = await PDFDocument.create();
+    const font = await out.embedFont(StandardFonts.Helvetica);
+
+    const task = pdfjsLib.getDocument({
+      data: state.originalBytes.slice(0),
+      ...(state.password ? { password: state.password } : {})
+    });
+    const jsDoc = await task.promise;
+
+    try {
+      for (let i = 0; i < state.pages.length; i++) {
+        const entry = state.pages[i];
+        const redactions = entry.annotations.filter(a => a.type === 'redact');
+
+        if (!redactions.length) {
+          const [copied] = await out.copyPages(srcDoc, [entry.srcIndex]);
+          out.addPage(copied);
+          if (entry.extraRotation) {
+            copied.setRotation(degrees(((copied.getRotation().angle || 0) + entry.extraRotation) % 360));
+          }
+          await drawAnnotationsOnPage(out, copied, entry, font, i);
+          continue;
+        }
+
+        // Rasterise the page with the redaction boxes painted in.
+        const page = await jsDoc.getPage(entry.srcIndex + 1);
+        const rotation = (page.rotate + entry.extraRotation) % 360;
+        const scale = 200 / 72;
+        const viewport = page.getViewport({ scale, rotation });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        const ctx = canvas.getContext('2d');
+        await page.render({ canvasContext: ctx, viewport }).promise;
+
+        ctx.fillStyle = '#000000';
+        for (const r of redactions) {
+          const [ax, ay] = viewport.convertToViewportPoint(Math.min(r.x1, r.x2), Math.max(r.y1, r.y2));
+          const [bx, by] = viewport.convertToViewportPoint(Math.max(r.x1, r.x2), Math.min(r.y1, r.y2));
+          ctx.fillRect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay));
+        }
+
+        const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+        const img = await out.embedPng(await blob.arrayBuffer());
+        const unscaled = page.getViewport({ scale: 1, rotation });
+        const newPage = out.addPage([unscaled.width, unscaled.height]);
+        newPage.drawImage(img, { x: 0, y: 0, width: unscaled.width, height: unscaled.height });
+
+        // Non-redaction markup still belongs on the page.
+        const rest = { ...entry, annotations: entry.annotations.filter(a => a.type !== 'redact'), extraRotation: 0 };
+        await drawAnnotationsOnPage(out, newPage, rest, font, i);
+      }
+    } finally {
+      await jsDoc.destroy();
+    }
+
+    stampMetadata(out);
+    const bytes = await out.save();
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfAs(`${base}-redacted.pdf`, bytes);
+    setStatus(saved
+      ? `Redacted ${pages.length} page${pages.length === 1 ? '' : 's'} — saved as ${basename(saved)}`
+      : '');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Redaction failed: ${err.message}`);
+  }
+}
+
+// ---------------- Password protection ----------------
+
+async function saveProtectedCopy() {
+  if (!state.pages.length) return;
+  const pw = await promptPassword({
+    title: 'Protect with a password',
+    note: 'The saved copy will require this password to open. Store it somewhere safe — it cannot be recovered from the file.'
+  });
+  if (!pw) return;
+
+  setStatus('Encrypting…');
+  try {
+    const { bytes } = await buildPdfBytes();
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfProtected(`${base}-protected.pdf`, bytes, pw);
+    setStatus(saved ? `Password-protected copy saved as ${basename(saved)}` : '');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Could not protect: ${err.message}`);
+  }
+}
+
+// ---------------- Small shared dialogs ----------------
+
+function confirmModal({ title, body, okLabel = 'OK' }) {
+  return new Promise((resolve) => {
+    const modal = $('confirm-modal');
+    $('confirm-title').textContent = title;
+    $('confirm-body').textContent = body;
+    $('confirm-ok').textContent = okLabel;
+    modal.classList.remove('hidden');
+    const done = (v) => {
+      modal.classList.add('hidden');
+      $('confirm-ok').removeEventListener('click', ok);
+      $('confirm-cancel').removeEventListener('click', cancel);
+      resolve(v);
+    };
+    const ok = () => done(true);
+    const cancel = () => done(false);
+    $('confirm-ok').addEventListener('click', ok);
+    $('confirm-cancel').addEventListener('click', cancel);
+  });
+}
+
+function promptPassword({ title, note }) {
+  return new Promise((resolve) => {
+    const modal = $('setpw-modal');
+    $('setpw-title').textContent = title;
+    $('setpw-note').textContent = note;
+    const a = $('setpw-input');
+    const b = $('setpw-confirm');
+    const err = $('setpw-error');
+    a.value = ''; b.value = '';
+    err.classList.add('hidden');
+    modal.classList.remove('hidden');
+    setTimeout(() => a.focus(), 0);
+
+    const done = (v) => {
+      modal.classList.add('hidden');
+      $('setpw-ok').removeEventListener('click', ok);
+      $('setpw-cancel').removeEventListener('click', cancel);
+      resolve(v);
+    };
+    const ok = () => {
+      if (!a.value) { err.textContent = 'Enter a password.'; err.classList.remove('hidden'); return; }
+      if (a.value !== b.value) { err.textContent = 'The two passwords do not match.'; err.classList.remove('hidden'); return; }
+      done(a.value);
+    };
+    const cancel = () => done(null);
+    $('setpw-ok').addEventListener('click', ok);
+    $('setpw-cancel').addEventListener('click', cancel);
+  });
+}
+
 // ---------------- Watermark ----------------
 
 function addWatermark() {
@@ -2068,10 +2424,16 @@ function updateToolbar() {
   ['btn-save', 'btn-export', 'btn-rotate-l', 'btn-rotate-r', 'btn-page-up', 'btn-page-down',
    'btn-delete-page', 'btn-watermark', 'btn-sign2', 'btn-insert-blank', 'btn-extract',
    'btn-split', 'btn-insert-pdf', 'btn-export-images',
-   'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images']
+   'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
+   'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
+  const marked = has && hasRedactions();
+  $('btn-apply-redactions').disabled = !marked;
+  $('protect-info').textContent = marked
+    ? 'Marked areas are only removed by “Apply Redactions”; a normal save just paints over them.'
+    : '';
   $('btn-fill-form').disabled = !has || !state.formFields.length;
   $('form-info').textContent = has
     ? (state.formFields.length ? `${state.formFields.length} fillable field${state.formFields.length === 1 ? '' : 's'} detected` : 'No form fields in this document')
@@ -2089,7 +2451,7 @@ function setTool(tool) {
 
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
-  ['home', 'organize', 'convert', 'form', 'tools'].forEach(n =>
+  ['home', 'organize', 'convert', 'form', 'protect', 'tools'].forEach(n =>
     $(`ribbon-${n}`).classList.toggle('hidden', n !== name));
 }
 
@@ -2183,6 +2545,12 @@ function wireUp() {
   $('btn-to-rtf').addEventListener('click', () => exportAsText('rtf'));
   $('btn-to-txt').addEventListener('click', () => exportAsText('txt'));
   $('btn-to-images').addEventListener('click', exportPagesAsImages);
+  $('tool-redact').addEventListener('click', () => setTool('redact'));
+  $('btn-apply-redactions').addEventListener('click', applyRedactionsAndSave);
+  $('btn-protect').addEventListener('click', saveProtectedCopy);
+  $('btn-bates').addEventListener('click', configureBates);
+  $('btn-header').addEventListener('click', () => configureHeaderFooter('header'));
+  $('btn-footer').addEventListener('click', () => configureHeaderFooter('footer'));
 
   // theme
   const applyTheme = (dark) => {
@@ -2272,7 +2640,8 @@ function enableTestHooks() {
     runSearchProxy: runSearch, gotoMatch, setToolProxy: setTool,
     searchStateRef: () => searchState,
     pdfjsRef: () => pdfjsLib,
-    extractTextBlocks, exportAsText,
+    extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
+    applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
     parsePageRange, extractPages, splitIntoFiles, insertPagesFromFile,
     insertBlankPage, exportPagesAsImages };
 }
