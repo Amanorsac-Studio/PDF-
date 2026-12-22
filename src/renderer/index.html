@@ -106,6 +106,7 @@
     </div>
 
     <div class="ribbon-row hidden" id="ribbon-tools">
+      <button id="btn-ocr" class="rtool" disabled><span class="ri">🔍</span> Recognise Text (OCR)…</button>
       <button id="btn-compress" class="rtool" disabled><span class="ri">🗜</span> Compress…</button>
       <button id="btn-find-replace" class="rtool" disabled><span class="ri">🔁</span> Find &amp; Replace…</button>
       <button id="btn-attach" class="rtool" disabled><span class="ri">📎</span> Attach Files…</button>
@@ -296,6 +297,7 @@
   </div>
 
   <script src="../../node_modules/pdf-lib/dist/pdf-lib.min.js"></script>
+  <script src="../../node_modules/tesseract.js/dist/tesseract.min.js"></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>

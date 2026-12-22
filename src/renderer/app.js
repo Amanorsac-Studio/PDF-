@@ -2179,6 +2179,190 @@ async function listAttachments() {
   }
 }
 
+// ---------------- OCR ----------------
+//
+// Scanned PDFs are pages of pixels: no text to select, search or export. OCR
+// recognises the words and writes them back as an invisible text layer sitting
+// exactly over the picture, which is how searchable scans are normally made —
+// the page still looks identical, but the words are now real text.
+//
+// Tesseract and the English training data are bundled, so this runs with the
+// network off like everything else in the app.
+
+let ocrWorker = null;
+
+// Recognised words are nested blocks > paragraphs > lines > words.
+function collectOcrWords(data) {
+  const words = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node.words)) words.push(...node.words);
+    for (const key of ['blocks', 'paragraphs', 'lines']) {
+      if (Array.isArray(node[key])) node[key].forEach(walk);
+    }
+  };
+  walk(data);
+  // Older shapes exposed a flat list; keep working with either.
+  if (!words.length && Array.isArray(data.words)) words.push(...data.words);
+  return words;
+}
+
+async function getOcrWorker() {
+  if (ocrWorker) return ocrWorker;
+  const { createWorker } = window.Tesseract;
+  setStatus('Starting the text recogniser\u2026');
+  ocrWorker = await createWorker('eng', 1, {
+    workerPath: '../../node_modules/tesseract.js/dist/worker.min.js',
+    corePath: '../../node_modules/tesseract.js-core',
+    langPath: '../../node_modules/@tesseract.js-data/eng/4.0.0',
+    gzip: true,
+    logger: (m) => {
+      if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+        setStatus(`Recognising text\u2026 ${Math.round(m.progress * 100)}%`);
+      }
+    }
+  });
+  return ocrWorker;
+}
+
+// A page with almost no extractable text is one worth running OCR over.
+async function pagesNeedingOcr() {
+  const need = [];
+  const task = pdfjsLib.getDocument({
+    data: state.originalBytes.slice(0),
+    ...(state.password ? { password: state.password } : {})
+  });
+  const doc = await task.promise;
+  try {
+    for (let i = 0; i < state.pages.length; i++) {
+      const page = await doc.getPage(state.pages[i].srcIndex + 1);
+      const content = await page.getTextContent();
+      const chars = content.items.reduce((n, it) => n + (it.str || '').trim().length, 0);
+      if (chars < 20) need.push(i);
+    }
+  } finally {
+    await doc.destroy();
+  }
+  return need;
+}
+
+async function runOcr() {
+  if (!state.pages.length) return;
+  if (!window.Tesseract) {
+    setStatus('The text recogniser is not available in this build');
+    return;
+  }
+
+  setStatus('Checking which pages need recognising\u2026');
+  let targets;
+  try {
+    targets = await pagesNeedingOcr();
+  } catch (err) {
+    setStatus(`Could not inspect the document: ${err.message}`);
+    return;
+  }
+
+  if (!targets.length) {
+    setStatus('Every page already has selectable text — nothing to recognise');
+    return;
+  }
+
+  const ok = await confirmModal({
+    title: 'Recognise text',
+    body: `${targets.length} of ${state.pages.length} page${state.pages.length === 1 ? '' : 's'} have no selectable text. ` +
+          'They will be read and an invisible text layer added, so the pages look the same but become searchable and copyable. ' +
+          'Recognition takes a few seconds per page and runs entirely on this machine.',
+    okLabel: 'Recognise and save a copy'
+  });
+  if (!ok) return;
+
+  try {
+    const worker = await getOcrWorker();
+    const out = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    const font = await out.embedFont(StandardFonts.Helvetica);
+
+    const task = pdfjsLib.getDocument({
+      data: state.originalBytes.slice(0),
+      ...(state.password ? { password: state.password } : {})
+    });
+    const jsDoc = await task.promise;
+
+    let totalWords = 0;
+    try {
+      for (let n = 0; n < targets.length; n++) {
+        const i = targets[n];
+        const entry = state.pages[i];
+        setStatus(`Recognising page ${i + 1} (${n + 1} of ${targets.length})\u2026`);
+
+        const page = await jsDoc.getPage(entry.srcIndex + 1);
+        const rotation = (page.rotate + entry.extraRotation) % 360;
+        // 300 dpi is the usual floor for reliable recognition.
+        const viewport = page.getViewport({ scale: 300 / 72, rotation });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+
+        const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+        // Word boxes have to be asked for; the default result carries plain text
+        // only, and they arrive nested inside blocks rather than as a flat list.
+        const { data } = await worker.recognize(blob, {}, { blocks: true });
+        const words = collectOcrWords(data)
+          .filter(w => w.text && w.text.trim() && w.confidence > 45 && /[A-Za-z0-9]/.test(w.text));
+        totalWords += words.length;
+
+        // Map recogniser pixels back to PDF points and draw the words invisibly.
+        const target = out.getPage(entry.srcIndex);
+        const { width: pw, height: ph } = target.getSize();
+        const sx = pw / canvas.width;
+        const sy = ph / canvas.height;
+
+        for (const w of words) {
+          const b = w.bbox;
+          const h = Math.max(1, (b.y1 - b.y0) * sy);
+          const text = sanitize(w.text);
+          if (!text.trim()) continue;
+          let size = h * 0.82;
+          // Squeeze the glyph size so the invisible word covers its own box,
+          // which keeps selection highlights aligned with the picture.
+          const want = (b.x1 - b.x0) * sx;
+          const natural = font.widthOfTextAtSize(text, size);
+          if (natural > 0 && want > 0) size = Math.max(2, Math.min(size, size * (want / natural)));
+          target.drawText(text, {
+            x: b.x0 * sx,
+            y: ph - (b.y1 * sy),
+            size,
+            font,
+            opacity: 0,                    // present to search and copy, invisible on screen
+            color: rgb(0, 0, 0)
+          });
+        }
+      }
+    } finally {
+      await jsDoc.destroy();
+    }
+
+    stampMetadata(out);
+    const bytes = await out.save();
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfAs(`${base}-searchable.pdf`, bytes);
+
+    if (saved) {
+      const data = await window.api.readFile(saved);
+      await loadPdf(saved, data);
+      setStatus(`Recognised ${totalWords} words across ${targets.length} page${targets.length === 1 ? '' : 's'} — saved as ${basename(saved)}`);
+    } else {
+      setStatus('');
+    }
+  } catch (err) {
+    console.error(err);
+    setStatus(`Text recognition failed: ${err.message}`);
+  }
+}
+
 // ---------------- Document operations ----------------
 
 // "1-3, 5, 8-" -> zero-based page indices, clamped to the document.
@@ -3193,7 +3377,7 @@ function updateToolbar() {
    'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
    'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext',
    'btn-print', 'btn-crop', 'btn-crop-clear', 'btn-compress', 'btn-find-replace',
-   'btn-attach', 'btn-list-attachments']
+   'btn-attach', 'btn-list-attachments', 'btn-ocr']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
@@ -3321,6 +3505,7 @@ function wireUp() {
   $('btn-new-blank').addEventListener('click', newBlankDocument);
   $('btn-crop').addEventListener('click', cropPages);
   $('btn-crop-clear').addEventListener('click', clearCrop);
+  $('btn-ocr').addEventListener('click', runOcr);
   $('btn-compress').addEventListener('click', compressDocument);
   $('btn-find-replace').addEventListener('click', findAndReplace);
   $('btn-attach').addEventListener('click', attachFiles);
@@ -3433,7 +3618,7 @@ function enableTestHooks() {
     searchStateRef: () => searchState,
     pdfjsRef: () => pdfjsLib,
     printDocument, newFromImages, newBlankDocument, cropPages, clearCrop,
-    compressDocument, findAndReplace, attachFiles, listAttachments,
+    compressDocument, findAndReplace, attachFiles, listAttachments, runOcr, pagesNeedingOcr,
     extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
     applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
     beginTextEdit, applyTextEditsPermanently, hasTextEdits, groupTextLines,

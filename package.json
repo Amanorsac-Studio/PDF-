@@ -18,8 +18,10 @@
   },
   "dependencies": {
     "@cantoo/pdf-lib": "^2.11.1",
+    "@tesseract.js-data/eng": "^1.0.0",
     "pdf-lib": "^1.17.1",
-    "pdfjs-dist": "^4.8.69"
+    "pdfjs-dist": "^4.8.69",
+    "tesseract.js": "^7.0.0"
   },
   "build": {
     "appId": "com.amanorsac.quickpdf",
