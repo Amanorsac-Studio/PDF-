@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 
 let mainWindow;
 
@@ -62,6 +63,12 @@ function buildMenu() {
           label: 'Save As…',
           accelerator: 'CmdOrCtrl+Shift+S',
           click: () => mainWindow.webContents.send('menu:saveas')
+        },
+        { type: 'separator' },
+        {
+          label: 'Print…',
+          accelerator: 'CmdOrCtrl+P',
+          click: () => mainWindow.webContents.send('menu:print')
         },
         { type: 'separator' },
         {
@@ -175,6 +182,52 @@ ipcMain.handle('doc:export', async (_evt, { format, blocks, suggestedName, title
 
   fs.writeFileSync(result.filePath, spec.build(blocks, title));
   return result.filePath;
+});
+
+// Printing the editor window would print the interface. Hand the finished PDF to
+// Chrome's own viewer in an offscreen window and print that instead.
+ipcMain.handle('print:pdf', async (_evt, { bytes }) => {
+  const tmp = path.join(os.tmpdir(), `quickpdf-print-${Date.now()}.pdf`);
+  fs.writeFileSync(tmp, Buffer.from(bytes));
+
+  const printWin = new BrowserWindow({
+    show: false,
+    webPreferences: { plugins: true, backgroundThrottling: false }
+  });
+
+  const cleanup = () => {
+    try { printWin.destroy(); } catch { /* already gone */ }
+    fs.rm(tmp, { force: true }, () => {});
+  };
+
+  try {
+    await printWin.loadURL(`file://${tmp.replace(/\\/g, '/')}`);
+    // The embedded viewer needs a moment before the document is printable.
+    await new Promise((r) => setTimeout(r, 900));
+    const result = await new Promise((resolve) => {
+      printWin.webContents.print({ silent: false, printBackground: true }, (ok, reason) =>
+        resolve({ ok, reason }));
+    });
+    cleanup();
+    return result;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+});
+
+ipcMain.handle('dialog:openImages', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose images',
+    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg'] }],
+    properties: ['openFile', 'multiSelections']
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return result.filePaths.map((filePath) => ({
+    filePath,
+    fmt: /\.png$/i.test(filePath) ? 'png' : 'jpg',
+    bytes: new Uint8Array(fs.readFileSync(filePath))
+  }));
 });
 
 ipcMain.handle('dialog:chooseFolder', async () => {

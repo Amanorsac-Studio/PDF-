@@ -10,13 +10,15 @@ contextBridge.exposeInMainWorld('api', {
   openImage: () => ipcRenderer.invoke('dialog:openImage'),
   statFile: (filePath) => ipcRenderer.invoke('file:stat', filePath),
   chooseFolder: () => ipcRenderer.invoke('dialog:chooseFolder'),
+  printPdf: (bytes) => ipcRenderer.invoke('print:pdf', { bytes }),
+  openImages: () => ipcRenderer.invoke('dialog:openImages'),
   savePdfProtected: (suggestedName, bytes, password) =>
     ipcRenderer.invoke('dialog:savePdfProtected', { suggestedName, bytes, password }),
   exportDoc: (format, blocks, suggestedName, title) =>
     ipcRenderer.invoke('doc:export', { format, blocks, suggestedName, title }),
   writeMany: (dir, files) => ipcRenderer.invoke('file:writeMany', { dir, files }),
   onMenu: (channel, cb) => {
-    const valid = ['menu:open', 'menu:save', 'menu:saveas', 'menu:merge'];
+    const valid = ['menu:open', 'menu:save', 'menu:saveas', 'menu:merge', 'menu:print'];
     if (valid.includes(channel)) ipcRenderer.on(channel, cb);
   },
   onOpenPath: (cb) => ipcRenderer.on('file:openpath', (_evt, payload) => cb(payload))

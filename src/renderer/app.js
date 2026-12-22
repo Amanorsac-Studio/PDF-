@@ -634,8 +634,11 @@ async function gotoOutlineDest(dest) {
 
 function switchPanel(name) {
   state.panel = name;
-  document.querySelectorAll('.nav-item[data-panel]').forEach(b =>
-    b.classList.toggle('active', b.dataset.panel === name));
+  document.querySelectorAll('.nav-item[data-panel]').forEach(b => {
+    const on = b.dataset.panel === name;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-current', on ? 'true' : 'false');
+  });
   $('panel-title').textContent =
     { pages: 'Pages', recent: 'Recent', starred: 'Starred', outline: 'Outline' }[name] || name;
   $('side-panel').classList.remove('hidden');
@@ -690,6 +693,39 @@ function renderPanel() {
         setCurrentPage(i);
         view.container.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
+
+      // Drag a thumbnail onto another to move the page there.
+      thumb.draggable = true;
+      thumb.setAttribute('role', 'listitem');
+      thumb.setAttribute('aria-label', `Page ${i + 1} of ${state.pages.length}`);
+      thumb.addEventListener('dragstart', (e) => {
+        e.dataTransfer.setData('text/plain', String(i));
+        e.dataTransfer.effectAllowed = 'move';
+        thumb.classList.add('dragging');
+      });
+      thumb.addEventListener('dragend', () => {
+        thumb.classList.remove('dragging');
+        document.querySelectorAll('.thumb.drop-target').forEach(t => t.classList.remove('drop-target'));
+      });
+      thumb.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        thumb.classList.add('drop-target');
+      });
+      thumb.addEventListener('dragleave', () => thumb.classList.remove('drop-target'));
+      thumb.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        thumb.classList.remove('drop-target');
+        const from = parseInt(e.dataTransfer.getData('text/plain'), 10);
+        if (isNaN(from) || from === i) return;
+        const [moved] = state.pages.splice(from, 1);
+        state.pages.splice(i, 0, moved);
+        state.currentPage = i;
+        markDirty();
+        await renderAll();
+        setStatus(`Moved page ${from + 1} to position ${i + 1}`);
+      });
+
       content.appendChild(thumb);
     }
   } else {
@@ -927,6 +963,27 @@ function drawAnnotations(pageIdx, temp = null) {
       ctx.font = `${st.size * state.zoom}px Helvetica, Arial, sans-serif`;
       ctx.fillText(st.text, p.x, p.y);
     }
+    ctx.restore();
+  }
+
+  const cropped = state.pages[pageIdx] && state.pages[pageIdx].crop;
+  if (cropped) {
+    const { l, b, r, t } = cropped;
+    const W = view.viewport.width, H = view.viewport.height;
+    const z = state.zoom;
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = "#9a9aa8";
+    ctx.fillRect(0, 0, W, t * z);
+    ctx.fillRect(0, H - b * z, W, b * z);
+    ctx.fillRect(0, t * z, l * z, H - (t + b) * z);
+    ctx.fillRect(W - r * z, t * z, r * z, H - (t + b) * z);
+    ctx.restore();
+    ctx.save();
+    ctx.strokeStyle = "#6c5ce7";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeRect(l * z, t * z, W - (l + r) * z, H - (t + b) * z);
     ctx.restore();
   }
 
@@ -1426,6 +1483,7 @@ async function buildInPlace() {
     if (entry.extraRotation) {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
+    applyCropToPage(page, entry);
     await drawAnnotationsOnPage(doc, page, entry, font, i);
   }
 
@@ -1473,6 +1531,7 @@ async function buildRasterized() {
     const unscaled = page.getViewport({ scale: 1, rotation: (page.rotate + entry.extraRotation) % 360 });
     const outPage = outDoc.addPage([unscaled.width, unscaled.height]);
     outPage.drawImage(img, { x: 0, y: 0, width: unscaled.width, height: unscaled.height });
+    applyCropToPage(outPage, entry);
     await drawAnnotationsOnPage(outDoc, outPage, entry, font, i);
   }
   } finally {
@@ -1507,6 +1566,7 @@ async function buildRebuilt() {
     if (entry.extraRotation) {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
+    applyCropToPage(page, entry);
     await drawAnnotationsOnPage(outDoc, page, entry, font, i);
   }
   stampMetadata(outDoc);
@@ -1739,6 +1799,139 @@ async function runMerge() {
     console.error(err);
     setStatus(`Merge failed: ${err.message}`);
   }
+}
+
+// ---------------- Print ----------------
+
+async function printDocument() {
+  if (!state.pages.length) return;
+  setStatus('Preparing to print\u2026');
+  try {
+    const { bytes } = await buildPdfBytes();
+    const r = await window.api.printPdf(bytes);
+    setStatus(r && r.ok ? 'Sent to printer'
+      : `Printing cancelled${r && r.reason && r.reason !== 'cancelled' ? ` (${r.reason})` : ''}`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Print failed: ${err.message}`);
+  }
+}
+
+// ---------------- Creating documents ----------------
+
+async function loadGeneratedPdf(bytes, title, status) {
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  await loadPdf(null, buf);
+  state.filePath = null;
+  document.title = `QuickPDF Editor \u2014 ${title}`;
+  markDirty();
+  updateQuickView();
+  setStatus(status);
+}
+
+async function newFromImages() {
+  const images = await window.api.openImages();
+  if (!images || !images.length) return;
+  setStatus(`Building a PDF from ${images.length} image${images.length === 1 ? '' : 's'}\u2026`);
+  try {
+    const doc = await PDFDocument.create();
+    for (const img of images) {
+      const embedded = img.fmt === 'png'
+        ? await doc.embedPng(img.bytes)
+        : await doc.embedJpg(img.bytes);
+      // One page per image, sized to the image so nothing is cropped or letterboxed.
+      const page = doc.addPage([embedded.width, embedded.height]);
+      page.drawImage(embedded, { x: 0, y: 0, width: embedded.width, height: embedded.height });
+    }
+    stampMetadata(doc);
+    await loadGeneratedPdf(await doc.save(), 'from images (unsaved)',
+      `Created a ${images.length}-page PDF \u2014 review, then Export to save`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Could not build the PDF: ${err.message}`);
+  }
+}
+
+async function newBlankDocument() {
+  const answer = await askRange({
+    title: 'New blank document',
+    note: 'How many pages, and what size? Letter or A4.',
+    value: '1, Letter',
+    placeholder: '1, Letter',
+    okLabel: 'Create'
+  });
+  if (answer === null) return;
+  const [countRaw = '1', sizeRaw = 'Letter'] = answer.split(',').map(s => s.trim());
+  const count = Math.max(1, Math.min(200, parseInt(countRaw, 10) || 1));
+  const size = /a4/i.test(sizeRaw) ? [595.28, 841.89] : [612, 792];
+  try {
+    const doc = await PDFDocument.create();
+    for (let i = 0; i < count; i++) doc.addPage(size);
+    stampMetadata(doc);
+    await loadGeneratedPdf(await doc.save(), 'blank (unsaved)',
+      `Created ${count} blank page${count === 1 ? '' : 's'} \u2014 review, then Export to save`);
+  } catch (err) {
+    setStatus(`Could not create the document: ${err.message}`);
+  }
+}
+
+// ---------------- Crop ----------------
+
+// Crop is a box on the page, not a destructive trim: PDF viewers show the
+// CropBox, and the content outside it stays in the file.
+async function cropPages() {
+  if (!state.pages.length) return;
+  const view = pageViews[state.currentPage];
+  if (!view) return;
+  const { width: pw, height: ph } = { width: view.viewport.width / state.zoom, height: view.viewport.height / state.zoom };
+
+  const answer = await askRange({
+    title: 'Crop pages',
+    note: `Margins to remove in points, as left, bottom, right, top. The page is ${Math.round(pw)} \u00D7 ${Math.round(ph)} pt. Add a page range after a semicolon, e.g. "36,36,36,36; 1-3".`,
+    value: '36, 36, 36, 36',
+    placeholder: '36, 36, 36, 36; 1-',
+    okLabel: 'Crop'
+  });
+  if (answer === null) return;
+
+  try {
+    const [marginPart, rangePart] = answer.split(';');
+    const m = marginPart.split(',').map(s => parseFloat(s.trim()));
+    if (m.length !== 4 || m.some(v => isNaN(v) || v < 0)) {
+      setStatus('Crop: give four margins in points, e.g. 36, 36, 36, 36');
+      return;
+    }
+    const indices = rangePart && rangePart.trim()
+      ? parsePageRange(rangePart, state.pages.length)
+      : state.pages.map((_, i) => i);
+
+    for (const i of indices) state.pages[i].crop = { l: m[0], b: m[1], r: m[2], t: m[3] };
+    markDirty();
+    await renderAll();
+    setStatus(`Cropped ${indices.length} page${indices.length === 1 ? '' : 's'} \u2014 content outside the box is hidden, not deleted`);
+  } catch (err) {
+    setStatus(`Crop failed: ${err.message}`);
+  }
+}
+
+function clearCrop() {
+  if (!state.pages.some(p => p.crop)) { setStatus('No pages are cropped'); return; }
+  state.pages.forEach(p => { delete p.crop; });
+  markDirty();
+  renderAll();
+  setStatus('Crop removed from all pages');
+}
+
+// Applies the stored crop boxes to a document being written out.
+function applyCropToPage(page, entry) {
+  if (!entry.crop) return;
+  const { l, b, r, t } = entry.crop;
+  const box = page.getMediaBox();
+  const x = box.x + l;
+  const y = box.y + b;
+  const width = box.width - l - r;
+  const height = box.height - b - t;
+  if (width > 1 && height > 1) page.setCropBox(x, y, width, height);
 }
 
 // ---------------- Document operations ----------------
@@ -2602,6 +2795,7 @@ async function applyRedactionsAndSave({ skipConfirm = false } = {}) {
           if (entry.extraRotation) {
             copied.setRotation(degrees(((copied.getRotation().angle || 0) + entry.extraRotation) % 360));
           }
+          applyCropToPage(copied, entry);
           await drawAnnotationsOnPage(out, copied, entry, font, i);
           continue;
         }
@@ -2752,7 +2946,8 @@ function updateToolbar() {
    'btn-delete-page', 'btn-watermark', 'btn-sign2', 'btn-insert-blank', 'btn-extract',
    'btn-split', 'btn-insert-pdf', 'btn-export-images',
    'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
-   'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext']
+   'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext',
+   'btn-print', 'btn-crop', 'btn-crop-clear']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
@@ -2770,15 +2965,25 @@ function updateToolbar() {
 
 function setTool(tool) {
   state.tool = tool;
-  document.querySelectorAll('.tool').forEach(b => b.classList.remove('active'));
-  $(`tool-${tool === 'ink' ? 'draw' : tool}`)?.classList.add('active');
+  document.querySelectorAll('.tool').forEach(b => {
+    b.classList.remove('active');
+    b.setAttribute('aria-pressed', 'false');
+  });
+  const activeBtn = $(`tool-${tool === 'ink' ? 'draw' : tool}`);
+  activeBtn?.classList.add('active');
+  activeBtn?.setAttribute('aria-pressed', 'true');
   document.querySelectorAll('.anno-layer').forEach(c => { c.className = `anno-layer tool-${tool}`; });
   applyToolPointerEventsAll();
   if (tool !== 'select') { state.selected = null; redrawAllAnnotations(); }
 }
 
 function switchTab(name) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.tab').forEach(t => {
+    const on = t.dataset.tab === name;
+    t.classList.toggle('active', on);
+    t.setAttribute('role', 'tab');
+    t.setAttribute('aria-selected', String(on));
+  });
   ['home', 'edit', 'organize', 'convert', 'form', 'protect', 'tools'].forEach(n =>
     $(`ribbon-${n}`).classList.toggle('hidden', n !== name));
 }
@@ -2865,6 +3070,11 @@ function wireUp() {
   $('btn-page-down').addEventListener('click', () => moveCurrentPage(1));
   $('btn-delete-page').addEventListener('click', deleteCurrentPage);
   $('btn-insert-blank').addEventListener('click', insertBlankPage);
+  $('btn-print').addEventListener('click', printDocument);
+  $('btn-new-images').addEventListener('click', newFromImages);
+  $('btn-new-blank').addEventListener('click', newBlankDocument);
+  $('btn-crop').addEventListener('click', cropPages);
+  $('btn-crop-clear').addEventListener('click', clearCrop);
   $('btn-extract').addEventListener('click', extractPages);
   $('btn-split').addEventListener('click', splitIntoFiles);
   $('btn-insert-pdf').addEventListener('click', insertPagesFromFile);
@@ -2920,6 +3130,7 @@ function wireUp() {
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); openSearch(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'p') { e.preventDefault(); printDocument(); return; }
     if (e.key === 'Escape' && !$('search-bar').classList.contains('hidden')) { closeSearch(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); }
     if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.shiftKey && e.key === 'Z'))) { e.preventDefault(); redo(); }
@@ -2954,6 +3165,7 @@ function wireUp() {
   window.api.onMenu('menu:save', () => save(false));
   window.api.onMenu('menu:saveas', () => save(true));
   window.api.onMenu('menu:merge', openMergeDialog);
+  window.api.onMenu('menu:print', printDocument);
 
   wireSignatureModal();
   switchPanel('recent');
@@ -2970,6 +3182,7 @@ function enableTestHooks() {
     runSearchProxy: runSearch, gotoMatch, setToolProxy: setTool,
     searchStateRef: () => searchState,
     pdfjsRef: () => pdfjsLib,
+    printDocument, newFromImages, newBlankDocument, cropPages, clearCrop,
     extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
     applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
     beginTextEdit, applyTextEditsPermanently, hasTextEdits, groupTextLines,
