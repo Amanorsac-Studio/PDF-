@@ -114,10 +114,15 @@ jobs:
             || { echo "::error::hardened runtime missing"; exit 1; }
           codesign --display --entitlements - --xml "$APP" | grep -q "get-task-allow" \
             && { echo "::error::debug entitlement present; Apple will reject"; exit 1; }
+          # An unstapled disk image means notarisation did not happen, whatever
+          # the build step reported. Fail on it rather than warn: a warning is
+          # how an unnotarised build ships looking like a success.
           for dmg in release/*.dmg; do
             echo "--- $dmg"
-            xcrun stapler validate "$dmg" || echo "::warning::$dmg is not stapled"
-            spctl --assess -vv --type open --context context:primary-signature "$dmg" || true
+            xcrun stapler validate "$dmg" \
+              || { echo "::error::$dmg is not stapled — notarisation did not happen (P32)"; exit 1; }
+            spctl --assess -vv --type open --context context:primary-signature "$dmg" \
+              || { echo "::error::$dmg fails Gatekeeper assessment"; exit 1; }
           done
 
       - name: List build output
