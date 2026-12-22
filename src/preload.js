@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('api', {
   chooseFolder: () => ipcRenderer.invoke('dialog:chooseFolder'),
   printPdf: (bytes) => ipcRenderer.invoke('print:pdf', { bytes }),
   openAnyFiles: () => ipcRenderer.invoke('dialog:openAnyFiles'),
+  signWithCertificate: (opts) => ipcRenderer.invoke('sign:certificate', opts),
   openImages: () => ipcRenderer.invoke('dialog:openImages'),
   savePdfProtected: (suggestedName, bytes, password) =>
     ipcRenderer.invoke('dialog:savePdfProtected', { suggestedName, bytes, password }),

@@ -216,6 +216,47 @@ ipcMain.handle('print:pdf', async (_evt, { bytes }) => {
   }
 });
 
+// A real digital signature: a PKCS#7 detached signature over the whole file,
+// which readers check to prove who signed it and that nothing changed since.
+// Distinct from the Sign tool, which places a drawn image and proves nothing.
+ipcMain.handle('sign:certificate', async (_evt, { bytes, passphrase, reason, name, location }) => {
+  const picked = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose your signing certificate',
+    filters: [{ name: 'PKCS#12 certificate', extensions: ['p12', 'pfx'] }],
+    properties: ['openFile']
+  });
+  if (picked.canceled || !picked.filePaths.length) return { cancelled: true };
+  const certPath = picked.filePaths[0];
+
+  const target = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save signed document',
+    defaultPath: 'signed.pdf',
+    filters: [{ name: 'PDF Documents', extensions: ['pdf'] }]
+  });
+  if (target.canceled || !target.filePath) return { cancelled: true };
+
+  const { PDFDocument } = require('pdf-lib');
+  const { pdflibAddPlaceholder } = require('@signpdf/placeholder-pdf-lib');
+  const { SignPdf } = require('@signpdf/signpdf');
+  const { P12Signer } = require('@signpdf/signer-p12');
+
+  const doc = await PDFDocument.load(Buffer.from(bytes), { ignoreEncryption: true });
+  pdflibAddPlaceholder({
+    pdfDoc: doc,
+    reason: reason || 'Approved',
+    contactInfo: name || '',
+    name: name || 'Signer',
+    location: location || ''
+  });
+  // Object streams would hide the signature dictionary from the signer.
+  const withPlaceholder = Buffer.from(await doc.save({ useObjectStreams: false }));
+
+  const signer = new P12Signer(fs.readFileSync(certPath), { passphrase: passphrase || '' });
+  const signed = await new SignPdf().sign(withPlaceholder, signer);
+  fs.writeFileSync(target.filePath, signed);
+  return { filePath: target.filePath, certPath: path.basename(certPath) };
+});
+
 ipcMain.handle('dialog:openAnyFiles', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Choose files to attach',

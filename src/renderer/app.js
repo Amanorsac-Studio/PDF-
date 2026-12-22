@@ -2545,6 +2545,80 @@ async function compareWithFile() {
   }
 }
 
+// ---------------- Certificate-based digital signature ----------------
+//
+// Different in kind from the Sign tool. That places a drawn image, which proves
+// nothing. This writes a PKCS#7 detached signature over the whole file, so a
+// reader can show who signed it and whether a single byte has changed since.
+// It needs a PKCS#12 certificate (.p12 or .pfx) and its passphrase.
+
+async function signWithCertificate() {
+  if (!state.pages.length) return;
+
+  if (hasRedactions() || hasTextEdits()) {
+    const go = await confirmModal({
+      title: 'Unapplied marks will be signed as they are',
+      body: 'This document has redaction marks or text replacements that have not been applied. ' +
+            'Signing seals the file as it is now, with the original text still underneath. ' +
+            'Apply them first if the signature is meant to cover the final wording.',
+      okLabel: 'Sign anyway'
+    });
+    if (!go) return;
+  }
+
+  const passphrase = await promptPassword({
+    title: 'Certificate passphrase',
+    note: 'Enter the passphrase for your .p12 or .pfx certificate. You will choose the certificate file next.'
+  });
+  if (passphrase === null) return;
+
+  setStatus('Signing\u2026');
+  try {
+    const { bytes } = await buildPdfBytes();
+    const result = await window.api.signWithCertificate({
+      bytes,
+      passphrase,
+      reason: 'Approved',
+      name: 'QuickPDF Editor',
+      location: ''
+    });
+    if (!result || result.cancelled) { setStatus(''); return; }
+    setStatus(`Signed with ${result.certPath} \u2014 saved as ${basename(result.filePath)}. ` +
+      'Any later edit will invalidate the signature.');
+  } catch (err) {
+    console.error(err);
+    const msg = /PKCS#?12|mac|password|invalid/i.test(err.message)
+      ? 'The passphrase did not match the certificate.'
+      : err.message;
+    setStatus(`Signing failed: ${msg}`);
+  }
+}
+
+// Reports what signatures a document already carries.
+async function checkSignatures() {
+  if (!state.pages.length) return;
+  try {
+    const raw = new Uint8Array(state.originalBytes);
+    let text = '';
+    for (let i = 0; i < raw.length; i += 0x8000) {
+      text += String.fromCharCode.apply(null, raw.subarray(i, i + 0x8000));
+    }
+    const sigs = (text.match(/\/ByteRange\s*\[/g) || []).length;
+    if (!sigs) { setStatus('This document is not digitally signed'); return; }
+
+    // A signature covering fewer bytes than the file means something was
+    // appended after signing, which readers report as "altered".
+    const m = text.match(/\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/);
+    const covers = m ? (Number(m[3]) + Number(m[4])) === raw.length : false;
+    setStatus(`${sigs} digital signature${sigs === 1 ? '' : 's'} present \u2014 ` +
+      (covers
+        ? 'the last one covers the whole file. Verify it in a reader that checks certificates.'
+        : 'the file has been changed since it was signed, so the signature no longer matches.'));
+  } catch (err) {
+    setStatus(`Could not read signatures: ${err.message}`);
+  }
+}
+
 // ---------------- Document operations ----------------
 
 // "1-3, 5, 8-" -> zero-based page indices, clamped to the document.
@@ -3559,7 +3633,8 @@ function updateToolbar() {
    'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
    'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext',
    'btn-print', 'btn-crop', 'btn-crop-clear', 'btn-compress', 'btn-find-replace',
-   'btn-attach', 'btn-list-attachments', 'btn-ocr', 'tool-note', 'btn-compare']
+   'btn-attach', 'btn-list-attachments', 'btn-ocr', 'tool-note', 'btn-compare',
+   'btn-cert-sign', 'btn-check-sig']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
@@ -3707,6 +3782,8 @@ function wireUp() {
   $('btn-apply-textedits').addEventListener('click', applyTextEditsPermanently);
   $('btn-apply-redactions').addEventListener('click', applyRedactionsAndSave);
   $('btn-protect').addEventListener('click', saveProtectedCopy);
+  $('btn-cert-sign').addEventListener('click', signWithCertificate);
+  $('btn-check-sig').addEventListener('click', checkSignatures);
   $('btn-bates').addEventListener('click', configureBates);
   $('btn-header').addEventListener('click', () => configureHeaderFooter('header'));
   $('btn-footer').addEventListener('click', () => configureHeaderFooter('footer'));
@@ -3803,7 +3880,7 @@ function enableTestHooks() {
     pdfjsRef: () => pdfjsLib,
     printDocument, newFromImages, newBlankDocument, cropPages, clearCrop,
     compressDocument, findAndReplace, attachFiles, listAttachments, runOcr, pagesNeedingOcr,
-    addStickyNote, compareWithFile, diffWords,
+    addStickyNote, compareWithFile, diffWords, signWithCertificate, checkSignatures,
     extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
     applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
     beginTextEdit, applyTextEditsPermanently, hasTextEdits, groupTextLines,
