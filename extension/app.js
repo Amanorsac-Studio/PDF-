@@ -42,7 +42,8 @@ const state = {
   redoStack: [],
   dirty: false,
   panel: 'recent',
-  outline: []
+  outline: [],
+  compareReport: null
 };
 
 const pageViews = []; // { container, pdfCanvas, annoCanvas, formLayer, viewport, page }
@@ -238,16 +239,44 @@ async function loadFormFields() {
     for (const field of fields) {
       const name = field.getName();
       let type = null, value = '', options = null;
-      const { PDFTextField, PDFCheckBox, PDFDropdown } = window.PDFLib;
+      const { PDFTextField, PDFCheckBox, PDFDropdown, PDFRadioGroup, PDFOptionList } = window.PDFLib;
       if (field instanceof PDFTextField) { type = 'text'; try { value = field.getText() || ''; } catch {} }
       else if (field instanceof PDFCheckBox) { type = 'checkbox'; try { value = field.isChecked(); } catch { value = false; } }
       else if (field instanceof PDFDropdown) {
         type = 'dropdown';
         try { options = field.getOptions(); value = (field.getSelected() || [])[0] || ''; } catch {}
-      } else continue; // radio groups, buttons, signatures: skip in v1
+      } else if (field instanceof PDFRadioGroup) {
+        type = 'radio';
+        try { options = field.getOptions(); value = field.getSelected() || ''; } catch {}
+      } else if (field instanceof PDFOptionList) {
+        type = 'optionlist';
+        try { options = field.getOptions(); value = (field.getSelected() || [])[0] || ''; } catch {}
+      } else continue; // push buttons and signature fields have nothing to fill
 
       const widgets = field.acroField.getWidgets();
       if (!widgets.length) continue;
+
+      // A radio group has one widget per option, each on its own rectangle.
+      if (type === 'radio') {
+        const opts = options || [];
+        widgets.forEach((rw, n) => {
+          const r = rw.getRectangle();
+          let pageIdx = -1;
+          try {
+            const pRef = rw.P();
+            pageIdx = pageRefs.findIndex(ref => pRef && ref === pRef);
+          } catch { /* fall through */ }
+          if (pageIdx < 0) pageIdx = 0;
+          state.formFields.push({
+            name, type: 'radio', srcPageIndex: pageIdx,
+            value, initial: value, options: opts,
+            optionValue: opts[n] !== undefined ? opts[n] : String(n),
+            rect: { x: r.x, y: r.y, w: r.width, h: r.height }
+          });
+        });
+        continue;
+      }
+
       const w = widgets[0];
       const rect = w.getRectangle();
       let srcPageIndex = -1;
@@ -309,8 +338,23 @@ function renderFormLayers() {
         el.type = 'checkbox';
         el.checked = !!f.value;
         el.addEventListener('change', () => { f.value = el.checked; markDirty(); });
-      } else if (f.type === 'dropdown') {
+      } else if (f.type === 'radio') {
+        // One widget per option; they share a name so the browser groups them.
+        el = document.createElement('input');
+        el.type = 'radio';
+        el.name = `radio-${f.name}`;
+        el.checked = f.value === f.optionValue;
+        el.addEventListener('change', () => {
+          if (!el.checked) return;
+          // Every widget of this group holds the group's value.
+          state.formFields
+            .filter(x => x.type === 'radio' && x.name === f.name)
+            .forEach(x => { x.value = f.optionValue; });
+          markDirty();
+        });
+      } else if (f.type === 'dropdown' || f.type === 'optionlist') {
         el = document.createElement('select');
+        if (f.type === 'optionlist') el.size = Math.min(4, (f.options || []).length || 1);
         (f.options || []).forEach(opt => {
           const o = document.createElement('option');
           o.value = o.textContent = opt;
@@ -634,10 +678,13 @@ async function gotoOutlineDest(dest) {
 
 function switchPanel(name) {
   state.panel = name;
-  document.querySelectorAll('.nav-item[data-panel]').forEach(b =>
-    b.classList.toggle('active', b.dataset.panel === name));
+  document.querySelectorAll('.nav-item[data-panel]').forEach(b => {
+    const on = b.dataset.panel === name;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-current', on ? 'true' : 'false');
+  });
   $('panel-title').textContent =
-    { pages: 'Pages', recent: 'Recent', starred: 'Starred', outline: 'Outline' }[name] || name;
+    { pages: 'Pages', recent: 'Recent', starred: 'Starred', outline: 'Outline', compare: 'Compare' }[name] || name;
   $('side-panel').classList.remove('hidden');
   renderPanel();
 }
@@ -645,6 +692,15 @@ function switchPanel(name) {
 function renderPanel() {
   const content = $('panel-content');
   content.innerHTML = '';
+
+  if (state.panel === 'compare') {
+    const pre = document.createElement('pre');
+    pre.className = 'compare-report';
+    pre.textContent = state.compareReport
+      || 'Run “Compare with…” from the Tools tab to see differences here.';
+    content.appendChild(pre);
+    return;
+  }
 
   if (state.panel === 'outline') {
     if (!state.pages.length) {
@@ -690,6 +746,39 @@ function renderPanel() {
         setCurrentPage(i);
         view.container.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
+
+      // Drag a thumbnail onto another to move the page there.
+      thumb.draggable = true;
+      thumb.setAttribute('role', 'listitem');
+      thumb.setAttribute('aria-label', `Page ${i + 1} of ${state.pages.length}`);
+      thumb.addEventListener('dragstart', (e) => {
+        e.dataTransfer.setData('text/plain', String(i));
+        e.dataTransfer.effectAllowed = 'move';
+        thumb.classList.add('dragging');
+      });
+      thumb.addEventListener('dragend', () => {
+        thumb.classList.remove('dragging');
+        document.querySelectorAll('.thumb.drop-target').forEach(t => t.classList.remove('drop-target'));
+      });
+      thumb.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        thumb.classList.add('drop-target');
+      });
+      thumb.addEventListener('dragleave', () => thumb.classList.remove('drop-target'));
+      thumb.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        thumb.classList.remove('drop-target');
+        const from = parseInt(e.dataTransfer.getData('text/plain'), 10);
+        if (isNaN(from) || from === i) return;
+        const [moved] = state.pages.splice(from, 1);
+        state.pages.splice(i, 0, moved);
+        state.currentPage = i;
+        markDirty();
+        await renderAll();
+        setStatus(`Moved page ${from + 1} to position ${i + 1}`);
+      });
+
       content.appendChild(thumb);
     }
   } else {
@@ -793,7 +882,7 @@ function annoBBoxView(view, a) {
     corners = [map(a.x, a.y), map(a.x + w, a.y + a.size)];
   } else if (a.type === 'rect' || a.type === 'ellipse') {
     corners = [map(a.x1, a.y1), map(a.x2, a.y2)];
-  } else if (a.type === 'image' || a.type === 'textedit') {
+  } else if (a.type === 'image' || a.type === 'textedit' || a.type === 'note') {
     corners = [map(a.x, a.y), map(a.x + a.w, a.y + a.h)];
   } else {
     corners = a.points.map(p => map(p.x, p.y));
@@ -845,6 +934,24 @@ function drawAnnotations(pageIdx, temp = null) {
       ctx.font = `${css.weight} ${a.size * state.zoom}px ${css.stack}`;
       const base = toView({ x: a.x, y: a.y });
       ctx.fillText(a.text, base.x, base.y);
+    } else if (a.type === 'note') {
+      const b = annoBBoxView(view, a);
+      const s = Math.max(16, b.w);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = a.color || '#ffd43b';
+      ctx.strokeStyle = '#8a6d00';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(b.x, b.y, s, s, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#4a3a00';
+      ctx.font = `bold ${s * 0.68}px Helvetica, Arial, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('!', b.x + s / 2, b.y + s / 2 + 1);
+      ctx.textAlign = 'start';
+      ctx.textBaseline = 'alphabetic';
     } else if (a.type === 'redact') {
       const b = annoBBoxView(view, a);
       ctx.globalAlpha = 1;
@@ -927,6 +1034,27 @@ function drawAnnotations(pageIdx, temp = null) {
       ctx.font = `${st.size * state.zoom}px Helvetica, Arial, sans-serif`;
       ctx.fillText(st.text, p.x, p.y);
     }
+    ctx.restore();
+  }
+
+  const cropped = state.pages[pageIdx] && state.pages[pageIdx].crop;
+  if (cropped) {
+    const { l, b, r, t } = cropped;
+    const W = view.viewport.width, H = view.viewport.height;
+    const z = state.zoom;
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = "#9a9aa8";
+    ctx.fillRect(0, 0, W, t * z);
+    ctx.fillRect(0, H - b * z, W, b * z);
+    ctx.fillRect(0, t * z, l * z, H - (t + b) * z);
+    ctx.fillRect(W - r * z, t * z, r * z, H - (t + b) * z);
+    ctx.restore();
+    ctx.save();
+    ctx.strokeStyle = "#6c5ce7";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeRect(l * z, t * z, W - (l + r) * z, H - (t + b) * z);
     ctx.restore();
   }
 
@@ -1021,7 +1149,7 @@ function attachPageEvents(pageIdx) {
       const dy = p.y - dragging.startPdf.y;
       const anno = state.pages[pageIdx].annotations[state.selected.annoIdx];
       const o = dragging.orig;
-      if (anno.type === 'text' || anno.type === 'image' || anno.type === 'textedit') {
+      if (anno.type === 'text' || anno.type === 'image' || anno.type === 'textedit' || anno.type === 'note') {
         anno.x = o.x + dx; anno.y = o.y + dy;
       } else if (anno.type === 'rect' || anno.type === 'ellipse') {
         anno.x1 = o.x1 + dx; anno.y1 = o.y1 + dy;
@@ -1056,6 +1184,7 @@ function attachPageEvents(pageIdx) {
   });
 
   canvas.addEventListener('click', (evt) => {
+    if (state.tool === 'note') { addStickyNote(pageIdx, toPdfPoint(evt)); return; }
     if (state.tool === 'edittext') { beginTextEdit(pageIdx, toPdfPoint(evt)); return; }
     if (state.tool !== 'text') return;
     const rect = canvas.getBoundingClientRect();
@@ -1076,7 +1205,7 @@ function hitTest(pageIdx, pdfPt) {
       const minX = Math.min(a.x1, a.x2) - tolerance, maxX = Math.max(a.x1, a.x2) + tolerance;
       const minY = Math.min(a.y1, a.y2) - tolerance, maxY = Math.max(a.y1, a.y2) + tolerance;
       if (pdfPt.x >= minX && pdfPt.x <= maxX && pdfPt.y >= minY && pdfPt.y <= maxY) return i;
-    } else if (a.type === 'image' || a.type === 'textedit') {
+    } else if (a.type === 'image' || a.type === 'textedit' || a.type === 'note') {
       if (pdfPt.x >= a.x && pdfPt.x <= a.x + a.w && pdfPt.y >= a.y && pdfPt.y <= a.y + a.h) return i;
     } else {
       const tol = tolerance + a.width / 2;
@@ -1305,11 +1434,17 @@ function applyFormValues(doc) {
   if (!state.formFields.some(f => f.value !== f.initial)) return false;
   try {
     const form = doc.getForm();
+    const done = new Set();
     for (const f of state.formFields) {
       try {
         if (f.type === 'text') form.getTextField(f.name).setText(f.value || '');
         else if (f.type === 'checkbox') { const cb = form.getCheckBox(f.name); f.value ? cb.check() : cb.uncheck(); }
         else if (f.type === 'dropdown' && f.value) form.getDropdown(f.name).select(f.value);
+        else if (f.type === 'optionlist' && f.value) form.getOptionList(f.name).select(f.value);
+        else if (f.type === 'radio' && f.value) {
+          // Several widgets share one group; selecting once is enough.
+          if (!done.has(f.name)) { form.getRadioGroup(f.name).select(f.value); done.add(f.name); }
+        }
       } catch (e) { console.warn(`Field ${f.name}:`, e.message); }
     }
     form.updateFieldAppearances();
@@ -1356,6 +1491,8 @@ async function drawAnnotationsOnPage(doc, page, entry, font, pageIdx = 0) {
           color: rgb(c.r / 255, c.g / 255, c.b / 255)
         });
       } catch (e) { console.warn('Text edit draw failed:', e.message); }
+    } else if (a.type === 'note') {
+      // Written as a real PDF annotation by attachNoteAnnotations, not drawn.
     } else if (a.type === 'redact') {
       // Cosmetic only on this path: the text underneath is still in the file.
       // Apply Redactions is what actually removes it.
@@ -1426,6 +1563,8 @@ async function buildInPlace() {
     if (entry.extraRotation) {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
+    applyCropToPage(page, entry);
+    attachNoteAnnotations(doc, page, entry);
     await drawAnnotationsOnPage(doc, page, entry, font, i);
   }
 
@@ -1473,6 +1612,7 @@ async function buildRasterized() {
     const unscaled = page.getViewport({ scale: 1, rotation: (page.rotate + entry.extraRotation) % 360 });
     const outPage = outDoc.addPage([unscaled.width, unscaled.height]);
     outPage.drawImage(img, { x: 0, y: 0, width: unscaled.width, height: unscaled.height });
+    applyCropToPage(outPage, entry);
     await drawAnnotationsOnPage(outDoc, outPage, entry, font, i);
   }
   } finally {
@@ -1507,6 +1647,8 @@ async function buildRebuilt() {
     if (entry.extraRotation) {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
+    applyCropToPage(page, entry);
+    attachNoteAnnotations(outDoc, page, entry);
     await drawAnnotationsOnPage(outDoc, page, entry, font, i);
   }
   stampMetadata(outDoc);
@@ -1738,6 +1880,742 @@ async function runMerge() {
   } catch (err) {
     console.error(err);
     setStatus(`Merge failed: ${err.message}`);
+  }
+}
+
+// ---------------- Print ----------------
+
+async function printDocument() {
+  if (!state.pages.length) return;
+  setStatus('Preparing to print\u2026');
+  try {
+    const { bytes } = await buildPdfBytes();
+    const r = await window.api.printPdf(bytes);
+    setStatus(r && r.ok ? 'Sent to printer'
+      : `Printing cancelled${r && r.reason && r.reason !== 'cancelled' ? ` (${r.reason})` : ''}`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Print failed: ${err.message}`);
+  }
+}
+
+// ---------------- Creating documents ----------------
+
+async function loadGeneratedPdf(bytes, title, status) {
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  await loadPdf(null, buf);
+  state.filePath = null;
+  document.title = `QuickPDF Editor \u2014 ${title}`;
+  markDirty();
+  updateQuickView();
+  setStatus(status);
+}
+
+async function newFromImages() {
+  const images = await window.api.openImages();
+  if (!images || !images.length) return;
+  setStatus(`Building a PDF from ${images.length} image${images.length === 1 ? '' : 's'}\u2026`);
+  try {
+    const doc = await PDFDocument.create();
+    for (const img of images) {
+      const embedded = img.fmt === 'png'
+        ? await doc.embedPng(img.bytes)
+        : await doc.embedJpg(img.bytes);
+      // One page per image, sized to the image so nothing is cropped or letterboxed.
+      const page = doc.addPage([embedded.width, embedded.height]);
+      page.drawImage(embedded, { x: 0, y: 0, width: embedded.width, height: embedded.height });
+    }
+    stampMetadata(doc);
+    await loadGeneratedPdf(await doc.save(), 'from images (unsaved)',
+      `Created a ${images.length}-page PDF \u2014 review, then Export to save`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Could not build the PDF: ${err.message}`);
+  }
+}
+
+async function newBlankDocument() {
+  const answer = await askRange({
+    title: 'New blank document',
+    note: 'How many pages, and what size? Letter or A4.',
+    value: '1, Letter',
+    placeholder: '1, Letter',
+    okLabel: 'Create'
+  });
+  if (answer === null) return;
+  const [countRaw = '1', sizeRaw = 'Letter'] = answer.split(',').map(s => s.trim());
+  const count = Math.max(1, Math.min(200, parseInt(countRaw, 10) || 1));
+  const size = /a4/i.test(sizeRaw) ? [595.28, 841.89] : [612, 792];
+  try {
+    const doc = await PDFDocument.create();
+    for (let i = 0; i < count; i++) doc.addPage(size);
+    stampMetadata(doc);
+    await loadGeneratedPdf(await doc.save(), 'blank (unsaved)',
+      `Created ${count} blank page${count === 1 ? '' : 's'} \u2014 review, then Export to save`);
+  } catch (err) {
+    setStatus(`Could not create the document: ${err.message}`);
+  }
+}
+
+// ---------------- Crop ----------------
+
+// Crop is a box on the page, not a destructive trim: PDF viewers show the
+// CropBox, and the content outside it stays in the file.
+async function cropPages() {
+  if (!state.pages.length) return;
+  const view = pageViews[state.currentPage];
+  if (!view) return;
+  const { width: pw, height: ph } = { width: view.viewport.width / state.zoom, height: view.viewport.height / state.zoom };
+
+  const answer = await askRange({
+    title: 'Crop pages',
+    note: `Margins to remove in points, as left, bottom, right, top. The page is ${Math.round(pw)} \u00D7 ${Math.round(ph)} pt. Add a page range after a semicolon, e.g. "36,36,36,36; 1-3".`,
+    value: '36, 36, 36, 36',
+    placeholder: '36, 36, 36, 36; 1-',
+    okLabel: 'Crop'
+  });
+  if (answer === null) return;
+
+  try {
+    const [marginPart, rangePart] = answer.split(';');
+    const m = marginPart.split(',').map(s => parseFloat(s.trim()));
+    if (m.length !== 4 || m.some(v => isNaN(v) || v < 0)) {
+      setStatus('Crop: give four margins in points, e.g. 36, 36, 36, 36');
+      return;
+    }
+    const indices = rangePart && rangePart.trim()
+      ? parsePageRange(rangePart, state.pages.length)
+      : state.pages.map((_, i) => i);
+
+    for (const i of indices) state.pages[i].crop = { l: m[0], b: m[1], r: m[2], t: m[3] };
+    markDirty();
+    await renderAll();
+    setStatus(`Cropped ${indices.length} page${indices.length === 1 ? '' : 's'} \u2014 content outside the box is hidden, not deleted`);
+  } catch (err) {
+    setStatus(`Crop failed: ${err.message}`);
+  }
+}
+
+function clearCrop() {
+  if (!state.pages.some(p => p.crop)) { setStatus('No pages are cropped'); return; }
+  state.pages.forEach(p => { delete p.crop; });
+  markDirty();
+  renderAll();
+  setStatus('Crop removed from all pages');
+}
+
+// Applies the stored crop boxes to a document being written out.
+function applyCropToPage(page, entry) {
+  if (!entry.crop) return;
+  const { l, b, r, t } = entry.crop;
+  const box = page.getMediaBox();
+  const x = box.x + l;
+  const y = box.y + b;
+  const width = box.width - l - r;
+  const height = box.height - b - t;
+  if (width > 1 && height > 1) page.setCropBox(x, y, width, height);
+}
+
+// ---------------- Compress ----------------
+
+// Two levers are available without a full PDF optimiser: object streams, which
+// pack the document's structure, and re-encoding pages as JPEG, which is where
+// the real savings are for scans and image-heavy files.
+async function compressDocument() {
+  if (!state.pages.length) return;
+  const answer = await askRange({
+    title: 'Compress',
+    note: 'Choose a level: "light" repacks the file structure and keeps text selectable. ' +
+          '"strong" re-renders pages as JPEG images, which is much smaller but loses selectable text.',
+    value: 'light',
+    placeholder: 'light',
+    okLabel: 'Compress'
+  });
+  if (answer === null) return;
+  const strong = /strong|hard|max/i.test(answer);
+
+  setStatus('Compressing\u2026');
+  try {
+    const before = state.originalBytes.byteLength;
+    let bytes;
+
+    if (!strong) {
+      const doc = await PDFDocument.load(state.originalBytes, {
+        ignoreEncryption: true,
+        ...(state.password ? { password: state.password } : {})
+      });
+      stampMetadata(doc);
+      bytes = await doc.save({ useObjectStreams: true });
+    } else {
+      const out = await PDFDocument.create();
+      const task = pdfjsLib.getDocument({
+        data: state.originalBytes.slice(0),
+        ...(state.password ? { password: state.password } : {})
+      });
+      const jsDoc = await task.promise;
+      try {
+        for (let i = 0; i < state.pages.length; i++) {
+          const entry = state.pages[i];
+          const page = await jsDoc.getPage(entry.srcIndex + 1);
+          const rotation = (page.rotate + entry.extraRotation) % 360;
+          const natural = page.getViewport({ scale: 1, rotation });
+          // Never enlarge. A page sized to its own image gains nothing from a
+          // higher scale, and re-encoding it bigger makes the file grow.
+          let scale = Math.min(110 / 72, 1600 / natural.width);
+          if (natural.width > 1000) scale = Math.min(scale, 1);
+          const viewport = page.getViewport({ scale, rotation });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.floor(viewport.width);
+          canvas.height = Math.floor(viewport.height);
+          await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+          const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.62));
+          const img = await out.embedJpg(await blob.arrayBuffer());
+          const p = out.addPage([natural.width, natural.height]);
+          p.drawImage(img, { x: 0, y: 0, width: natural.width, height: natural.height });
+        }
+      } finally {
+        await jsDoc.destroy();
+      }
+      stampMetadata(out);
+      bytes = await out.save({ useObjectStreams: true });
+    }
+
+    const after = bytes.byteLength;
+    const pct = Math.round((1 - after / before) * 100);
+    const kb = (n) => `${Math.round(n / 1024)} KB`;
+
+    // Writing a file the same size as the original just wastes the user's time.
+    if (after >= before * 0.99) {
+      setStatus(`No worthwhile saving — ${kb(before)} in, ${kb(after)} out, so nothing was written.` +
+        (strong ? '' : ' Most of this file is image data; try "strong".'));
+      return;
+    }
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfAs(`${base}-compressed.pdf`, bytes);
+    setStatus(saved
+      ? `Compressed ${kb(before)} to ${kb(after)} (${pct}% smaller)${strong ? ' — pages are now images' : ''}`
+      : '');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Compression failed: ${err.message}`);
+  }
+}
+
+// ---------------- Find and replace ----------------
+
+// Replacement reuses the text editor: each hit becomes a replaced run, which is
+// the only dependable way to put new characters on a page whose fonts are subset.
+async function findAndReplace() {
+  if (!state.pages.length) return;
+  const answer = await askRange({
+    title: 'Find and replace',
+    note: 'Enter the text to find and its replacement, separated by "=>". Matching is case-sensitive.',
+    value: '',
+    placeholder: 'old text => new text',
+    okLabel: 'Replace all'
+  });
+  if (answer === null) return;
+
+  const [findRaw, replaceRaw] = answer.split('=>');
+  const find = (findRaw || '').trim();
+  const replacement = (replaceRaw === undefined ? '' : replaceRaw).trim();
+  if (!find) { setStatus('Find and replace: give the text to find'); return; }
+
+  let hits = 0;
+  for (let i = 0; i < state.pages.length; i++) {
+    const view = pageViews[i];
+    if (!view || !view.textLines) continue;
+    for (const line of view.textLines) {
+      if (!line.text.includes(find)) continue;
+      const colours = sampleLineColours(i, line);
+      state.pages[i].annotations.push({
+        type: 'textedit',
+        x: line.x, y: line.y, w: line.w, h: line.h,
+        size: line.size,
+        text: line.text.split(find).join(replacement),
+        original: line.text,
+        color: colours.fg,
+        bg: colours.bg,
+        family: line.family,
+        bold: line.bold
+      });
+      state.undoStack.push({
+        action: 'add', pageIdx: i, annoIdx: state.pages[i].annotations.length - 1
+      });
+      hits++;
+    }
+  }
+
+  if (!hits) { setStatus(`“${find}” not found`); return; }
+  markDirty();
+  updateToolbar();
+  redrawAllAnnotations();
+  setStatus(`Replaced ${hits} line${hits === 1 ? '' : 's'} — originals stay in the file until applied permanently`);
+}
+
+// ---------------- Attachments ----------------
+
+async function attachFiles() {
+  if (!state.pages.length) return;
+  const files = await window.api.openAnyFiles();
+  if (!files || !files.length) return;
+
+  setStatus(`Attaching ${files.length} file${files.length === 1 ? '' : 's'}\u2026`);
+  try {
+    const doc = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    for (const f of files) {
+      await doc.attach(f.bytes, f.name, {
+        mimeType: f.mime || 'application/octet-stream',
+        description: `Attached with QuickPDF Editor`,
+        creationDate: new Date(),
+        modificationDate: new Date()
+      });
+    }
+    const bytes = await doc.save();
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await loadPdf(state.filePath, buf);
+    markDirty();
+    setStatus(`Attached ${files.length} file${files.length === 1 ? '' : 's'} \u2014 unsaved`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Could not attach: ${err.message}`);
+  }
+}
+
+async function listAttachments() {
+  if (!state.pages.length) return;
+  try {
+    const { PDFName, PDFDict } = window.PDFLib;
+    const doc = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    const names = doc.catalog.lookup(PDFName.of('Names'));
+    const embedded = names instanceof PDFDict ? names.lookup(PDFName.of('EmbeddedFiles')) : null;
+    const arr = embedded instanceof PDFDict ? embedded.lookup(PDFName.of('Names')) : null;
+    const found = [];
+    if (arr && typeof arr.size === 'function') {
+      for (let i = 0; i < arr.size(); i += 2) {
+        const n = arr.lookup(i);
+        if (n && typeof n.decodeText === 'function') found.push(n.decodeText());
+        else if (n && typeof n.asString === 'function') found.push(n.asString());
+      }
+    }
+    setStatus(found.length
+      ? `${found.length} attachment${found.length === 1 ? '' : 's'}: ${found.join(', ')}`
+      : 'This document has no attachments');
+  } catch (err) {
+    setStatus(`Could not read attachments: ${err.message}`);
+  }
+}
+
+// ---------------- OCR ----------------
+//
+// Scanned PDFs are pages of pixels: no text to select, search or export. OCR
+// recognises the words and writes them back as an invisible text layer sitting
+// exactly over the picture, which is how searchable scans are normally made —
+// the page still looks identical, but the words are now real text.
+//
+// Tesseract and the English training data are bundled, so this runs with the
+// network off like everything else in the app.
+
+let ocrWorker = null;
+
+// Recognised words are nested blocks > paragraphs > lines > words.
+function collectOcrWords(data) {
+  const words = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node.words)) words.push(...node.words);
+    for (const key of ['blocks', 'paragraphs', 'lines']) {
+      if (Array.isArray(node[key])) node[key].forEach(walk);
+    }
+  };
+  walk(data);
+  // Older shapes exposed a flat list; keep working with either.
+  if (!words.length && Array.isArray(data.words)) words.push(...data.words);
+  return words;
+}
+
+async function getOcrWorker() {
+  if (ocrWorker) return ocrWorker;
+  const { createWorker } = window.Tesseract;
+  setStatus('Starting the text recogniser\u2026');
+  ocrWorker = await createWorker('eng', 1, {
+    workerPath: '../../node_modules/tesseract.js/dist/worker.min.js',
+    corePath: '../../node_modules/tesseract.js-core',
+    langPath: '../../node_modules/@tesseract.js-data/eng/4.0.0',
+    gzip: true,
+    logger: (m) => {
+      if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+        setStatus(`Recognising text\u2026 ${Math.round(m.progress * 100)}%`);
+      }
+    }
+  });
+  return ocrWorker;
+}
+
+// A page with almost no extractable text is one worth running OCR over.
+async function pagesNeedingOcr() {
+  const need = [];
+  const task = pdfjsLib.getDocument({
+    data: state.originalBytes.slice(0),
+    ...(state.password ? { password: state.password } : {})
+  });
+  const doc = await task.promise;
+  try {
+    for (let i = 0; i < state.pages.length; i++) {
+      const page = await doc.getPage(state.pages[i].srcIndex + 1);
+      const content = await page.getTextContent();
+      const chars = content.items.reduce((n, it) => n + (it.str || '').trim().length, 0);
+      if (chars < 20) need.push(i);
+    }
+  } finally {
+    await doc.destroy();
+  }
+  return need;
+}
+
+async function runOcr() {
+  if (!state.pages.length) return;
+  if (!window.Tesseract) {
+    setStatus('The text recogniser is not available in this build');
+    return;
+  }
+
+  setStatus('Checking which pages need recognising\u2026');
+  let targets;
+  try {
+    targets = await pagesNeedingOcr();
+  } catch (err) {
+    setStatus(`Could not inspect the document: ${err.message}`);
+    return;
+  }
+
+  if (!targets.length) {
+    setStatus('Every page already has selectable text — nothing to recognise');
+    return;
+  }
+
+  const ok = await confirmModal({
+    title: 'Recognise text',
+    body: `${targets.length} of ${state.pages.length} page${state.pages.length === 1 ? '' : 's'} have no selectable text. ` +
+          'They will be read and an invisible text layer added, so the pages look the same but become searchable and copyable. ' +
+          'Recognition takes a few seconds per page and runs entirely on this machine.',
+    okLabel: 'Recognise and save a copy'
+  });
+  if (!ok) return;
+
+  try {
+    const worker = await getOcrWorker();
+    const out = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    const font = await out.embedFont(StandardFonts.Helvetica);
+
+    const task = pdfjsLib.getDocument({
+      data: state.originalBytes.slice(0),
+      ...(state.password ? { password: state.password } : {})
+    });
+    const jsDoc = await task.promise;
+
+    let totalWords = 0;
+    try {
+      for (let n = 0; n < targets.length; n++) {
+        const i = targets[n];
+        const entry = state.pages[i];
+        setStatus(`Recognising page ${i + 1} (${n + 1} of ${targets.length})\u2026`);
+
+        const page = await jsDoc.getPage(entry.srcIndex + 1);
+        const rotation = (page.rotate + entry.extraRotation) % 360;
+        // 300 dpi is the usual floor for reliable recognition.
+        const viewport = page.getViewport({ scale: 300 / 72, rotation });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+
+        const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+        // Word boxes have to be asked for; the default result carries plain text
+        // only, and they arrive nested inside blocks rather than as a flat list.
+        const { data } = await worker.recognize(blob, {}, { blocks: true });
+        const words = collectOcrWords(data)
+          .filter(w => w.text && w.text.trim() && w.confidence > 45 && /[A-Za-z0-9]/.test(w.text));
+        totalWords += words.length;
+
+        // Map recogniser pixels back to PDF points and draw the words invisibly.
+        const target = out.getPage(entry.srcIndex);
+        const { width: pw, height: ph } = target.getSize();
+        const sx = pw / canvas.width;
+        const sy = ph / canvas.height;
+
+        for (const w of words) {
+          const b = w.bbox;
+          const h = Math.max(1, (b.y1 - b.y0) * sy);
+          const text = sanitize(w.text);
+          if (!text.trim()) continue;
+          let size = h * 0.82;
+          // Squeeze the glyph size so the invisible word covers its own box,
+          // which keeps selection highlights aligned with the picture.
+          const want = (b.x1 - b.x0) * sx;
+          const natural = font.widthOfTextAtSize(text, size);
+          if (natural > 0 && want > 0) size = Math.max(2, Math.min(size, size * (want / natural)));
+          target.drawText(text, {
+            x: b.x0 * sx,
+            y: ph - (b.y1 * sy),
+            size,
+            font,
+            opacity: 0,                    // present to search and copy, invisible on screen
+            color: rgb(0, 0, 0)
+          });
+        }
+      }
+    } finally {
+      await jsDoc.destroy();
+    }
+
+    stampMetadata(out);
+    const bytes = await out.save();
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfAs(`${base}-searchable.pdf`, bytes);
+
+    if (saved) {
+      const data = await window.api.readFile(saved);
+      await loadPdf(saved, data);
+      setStatus(`Recognised ${totalWords} words across ${targets.length} page${targets.length === 1 ? '' : 's'} — saved as ${basename(saved)}`);
+    } else {
+      setStatus('');
+    }
+  } catch (err) {
+    console.error(err);
+    setStatus(`Text recognition failed: ${err.message}`);
+  }
+}
+
+// ---------------- Sticky notes ----------------
+//
+// Written as real PDF Text annotations rather than drawn marks, so other
+// readers show them as notes you can open, not as a picture of a note.
+
+function addStickyNote(pageIdx, pdfPt) {
+  const text = prompt('Note:', '');
+  if (text === null || !text.trim()) return;
+  state.pages[pageIdx].annotations.push({
+    type: 'note',
+    x: pdfPt.x, y: pdfPt.y,
+    w: 20, h: 20,
+    text: text.trim(),
+    color: state.color,
+    author: 'QuickPDF'
+  });
+  state.undoStack.push({
+    action: 'add', pageIdx, annoIdx: state.pages[pageIdx].annotations.length - 1
+  });
+  markDirty();
+  updateToolbar();
+  drawAnnotations(pageIdx);
+  setStatus('Note added — hover it to read, drag to move');
+}
+
+// Builds the annotation dictionary pdf-lib does not wrap for us.
+function attachNoteAnnotations(doc, page, entry) {
+  const notes = entry.annotations.filter(a => a.type === 'note');
+  if (!notes.length) return;
+  const { PDFName, PDFString, PDFArray, PDFNumber } = window.PDFLib;
+
+  const existing = page.node.Annots();
+  const annots = existing || PDFArray.withContext(doc.context);
+
+  for (const n of notes) {
+    const c = hexToRgb(n.color || '#ffd43b');
+    const colour = PDFArray.withContext(doc.context);
+    [c.r / 255, c.g / 255, c.b / 255].forEach(v => colour.push(PDFNumber.of(v)));
+
+    const rect = PDFArray.withContext(doc.context);
+    [n.x, n.y, n.x + n.w, n.y + n.h].forEach(v => rect.push(PDFNumber.of(v)));
+
+    const dict = doc.context.obj({
+      Type: PDFName.of('Annot'),
+      Subtype: PDFName.of('Text'),
+      Name: PDFName.of('Comment'),
+      Rect: rect,
+      Contents: PDFString.of(sanitize(n.text)),
+      T: PDFString.of(n.author || 'QuickPDF'),
+      C: colour,
+      F: PDFNumber.of(4)          // print the note marker
+    });
+    annots.push(doc.context.register(dict));
+  }
+
+  if (!existing) page.node.set(PDFName.of('Annots'), annots);
+}
+
+// ---------------- Compare two documents ----------------
+
+// A word-level comparison of the extracted text. It answers "what changed in the
+// wording", not "what moved on the page" — layout differences are not reported.
+function diffWords(a, b) {
+  const A = a.split(/\s+/).filter(Boolean);
+  const B = b.split(/\s+/).filter(Boolean);
+  // Longest common subsequence over words, which keeps the report readable.
+  const n = A.length, m = B.length;
+  const max = 4000;
+  if (n > max || m > max) {
+    return { truncated: true, added: Math.abs(m - n), removed: 0, samples: [] };
+  }
+  const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const added = [], removed = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) removed.push(A[i++]);
+    else added.push(B[j++]);
+  }
+  while (i < n) removed.push(A[i++]);
+  while (j < m) added.push(B[j++]);
+  return { truncated: false, added, removed };
+}
+
+async function compareWithFile() {
+  if (!state.pages.length) return;
+  const picked = await window.api.openMultiplePdfs();
+  if (!picked || !picked.length) return;
+  const other = picked[0];
+
+  setStatus(`Comparing with ${basename(other.filePath)}\u2026`);
+  try {
+    const readAll = async (data, password) => {
+      const task = pdfjsLib.getDocument({ data: data.slice(0), ...(password ? { password } : {}) });
+      const doc = await task.promise;
+      const pages = [];
+      try {
+        for (let i = 1; i <= doc.numPages; i++) {
+          const c = await (await doc.getPage(i)).getTextContent();
+          pages.push(c.items.map(x => x.str).join(' ').replace(/\s+/g, ' ').trim());
+        }
+      } finally { await doc.destroy(); }
+      return pages;
+    };
+
+    const mine = await readAll(state.originalBytes, state.password);
+    const theirs = await readAll(other.data);
+
+    const lines = [];
+    lines.push(`Comparing ${basename(state.filePath) || 'current document'} with ${basename(other.filePath)}`);
+    lines.push(`${mine.length} pages vs ${theirs.length} pages`);
+    lines.push('');
+
+    const count = Math.max(mine.length, theirs.length);
+    let changed = 0;
+    for (let i = 0; i < count; i++) {
+      const a = mine[i] ?? '';
+      const b = theirs[i] ?? '';
+      if (a === b) continue;
+      changed++;
+      if (!a) { lines.push(`Page ${i + 1}: only in the other document`); continue; }
+      if (!b) { lines.push(`Page ${i + 1}: only in this document`); continue; }
+      const d = diffWords(a, b);
+      if (d.truncated) { lines.push(`Page ${i + 1}: differs (too long to diff word by word)`); continue; }
+      lines.push(`Page ${i + 1}: ${d.removed.length} removed, ${d.added.length} added`);
+      if (d.removed.length) lines.push(`    removed: ${d.removed.slice(0, 18).join(' ')}${d.removed.length > 18 ? ' …' : ''}`);
+      if (d.added.length) lines.push(`    added:   ${d.added.slice(0, 18).join(' ')}${d.added.length > 18 ? ' …' : ''}`);
+    }
+
+    if (!changed) lines.push('The extracted text is identical on every page.');
+    lines.push('');
+    lines.push('Text only — layout, images and formatting are not compared.');
+
+    state.compareReport = lines.join('\n');
+    switchPanel('compare');
+    setStatus(changed
+      ? `${changed} page${changed === 1 ? ' differs' : 's differ'} — see the Compare panel`
+      : 'No text differences found');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Compare failed: ${err.message}`);
+  }
+}
+
+// ---------------- Certificate-based digital signature ----------------
+//
+// Different in kind from the Sign tool. That places a drawn image, which proves
+// nothing. This writes a PKCS#7 detached signature over the whole file, so a
+// reader can show who signed it and whether a single byte has changed since.
+// It needs a PKCS#12 certificate (.p12 or .pfx) and its passphrase.
+
+async function signWithCertificate() {
+  if (!state.pages.length) return;
+
+  if (hasRedactions() || hasTextEdits()) {
+    const go = await confirmModal({
+      title: 'Unapplied marks will be signed as they are',
+      body: 'This document has redaction marks or text replacements that have not been applied. ' +
+            'Signing seals the file as it is now, with the original text still underneath. ' +
+            'Apply them first if the signature is meant to cover the final wording.',
+      okLabel: 'Sign anyway'
+    });
+    if (!go) return;
+  }
+
+  const passphrase = await promptPassword({
+    title: 'Certificate passphrase',
+    note: 'Enter the passphrase for your .p12 or .pfx certificate. You will choose the certificate file next.'
+  });
+  if (passphrase === null) return;
+
+  setStatus('Signing\u2026');
+  try {
+    const { bytes } = await buildPdfBytes();
+    const result = await window.api.signWithCertificate({
+      bytes,
+      passphrase,
+      reason: 'Approved',
+      name: 'QuickPDF Editor',
+      location: ''
+    });
+    if (!result || result.cancelled) { setStatus(''); return; }
+    setStatus(`Signed with ${result.certPath} \u2014 saved as ${basename(result.filePath)}. ` +
+      'Any later edit will invalidate the signature.');
+  } catch (err) {
+    console.error(err);
+    const msg = /PKCS#?12|mac|password|invalid/i.test(err.message)
+      ? 'The passphrase did not match the certificate.'
+      : err.message;
+    setStatus(`Signing failed: ${msg}`);
+  }
+}
+
+// Reports what signatures a document already carries.
+async function checkSignatures() {
+  if (!state.pages.length) return;
+  try {
+    const raw = new Uint8Array(state.originalBytes);
+    let text = '';
+    for (let i = 0; i < raw.length; i += 0x8000) {
+      text += String.fromCharCode.apply(null, raw.subarray(i, i + 0x8000));
+    }
+    const sigs = (text.match(/\/ByteRange\s*\[/g) || []).length;
+    if (!sigs) { setStatus('This document is not digitally signed'); return; }
+
+    // A signature covering fewer bytes than the file means something was
+    // appended after signing, which readers report as "altered".
+    const m = text.match(/\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/);
+    const covers = m ? (Number(m[3]) + Number(m[4])) === raw.length : false;
+    setStatus(`${sigs} digital signature${sigs === 1 ? '' : 's'} present \u2014 ` +
+      (covers
+        ? 'the last one covers the whole file. Verify it in a reader that checks certificates.'
+        : 'the file has been changed since it was signed, so the signature no longer matches.'));
+  } catch (err) {
+    setStatus(`Could not read signatures: ${err.message}`);
   }
 }
 
@@ -2602,6 +3480,7 @@ async function applyRedactionsAndSave({ skipConfirm = false } = {}) {
           if (entry.extraRotation) {
             copied.setRotation(degrees(((copied.getRotation().angle || 0) + entry.extraRotation) % 360));
           }
+          applyCropToPage(copied, entry);
           await drawAnnotationsOnPage(out, copied, entry, font, i);
           continue;
         }
@@ -2752,7 +3631,10 @@ function updateToolbar() {
    'btn-delete-page', 'btn-watermark', 'btn-sign2', 'btn-insert-blank', 'btn-extract',
    'btn-split', 'btn-insert-pdf', 'btn-export-images',
    'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
-   'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext']
+   'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext',
+   'btn-print', 'btn-crop', 'btn-crop-clear', 'btn-compress', 'btn-find-replace',
+   'btn-attach', 'btn-list-attachments', 'btn-ocr', 'tool-note', 'btn-compare',
+   'btn-cert-sign', 'btn-check-sig']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
@@ -2770,15 +3652,25 @@ function updateToolbar() {
 
 function setTool(tool) {
   state.tool = tool;
-  document.querySelectorAll('.tool').forEach(b => b.classList.remove('active'));
-  $(`tool-${tool === 'ink' ? 'draw' : tool}`)?.classList.add('active');
+  document.querySelectorAll('.tool').forEach(b => {
+    b.classList.remove('active');
+    b.setAttribute('aria-pressed', 'false');
+  });
+  const activeBtn = $(`tool-${tool === 'ink' ? 'draw' : tool}`);
+  activeBtn?.classList.add('active');
+  activeBtn?.setAttribute('aria-pressed', 'true');
   document.querySelectorAll('.anno-layer').forEach(c => { c.className = `anno-layer tool-${tool}`; });
   applyToolPointerEventsAll();
   if (tool !== 'select') { state.selected = null; redrawAllAnnotations(); }
 }
 
 function switchTab(name) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.tab').forEach(t => {
+    const on = t.dataset.tab === name;
+    t.classList.toggle('active', on);
+    t.setAttribute('role', 'tab');
+    t.setAttribute('aria-selected', String(on));
+  });
   ['home', 'edit', 'organize', 'convert', 'form', 'protect', 'tools'].forEach(n =>
     $(`ribbon-${n}`).classList.toggle('hidden', n !== name));
 }
@@ -2865,6 +3757,16 @@ function wireUp() {
   $('btn-page-down').addEventListener('click', () => moveCurrentPage(1));
   $('btn-delete-page').addEventListener('click', deleteCurrentPage);
   $('btn-insert-blank').addEventListener('click', insertBlankPage);
+  $('btn-print').addEventListener('click', printDocument);
+  $('btn-new-images').addEventListener('click', newFromImages);
+  $('btn-new-blank').addEventListener('click', newBlankDocument);
+  $('btn-crop').addEventListener('click', cropPages);
+  $('btn-crop-clear').addEventListener('click', clearCrop);
+  $('btn-ocr').addEventListener('click', runOcr);
+  $('btn-compress').addEventListener('click', compressDocument);
+  $('btn-find-replace').addEventListener('click', findAndReplace);
+  $('btn-attach').addEventListener('click', attachFiles);
+  $('btn-list-attachments').addEventListener('click', listAttachments);
   $('btn-extract').addEventListener('click', extractPages);
   $('btn-split').addEventListener('click', splitIntoFiles);
   $('btn-insert-pdf').addEventListener('click', insertPagesFromFile);
@@ -2873,11 +3775,15 @@ function wireUp() {
   $('btn-to-rtf').addEventListener('click', () => exportAsText('rtf'));
   $('btn-to-txt').addEventListener('click', () => exportAsText('txt'));
   $('btn-to-images').addEventListener('click', exportPagesAsImages);
+  $('tool-note').addEventListener('click', () => setTool('note'));
+  $('btn-compare').addEventListener('click', compareWithFile);
   $('tool-redact').addEventListener('click', () => setTool('redact'));
   $('tool-edittext').addEventListener('click', () => setTool('edittext'));
   $('btn-apply-textedits').addEventListener('click', applyTextEditsPermanently);
   $('btn-apply-redactions').addEventListener('click', applyRedactionsAndSave);
   $('btn-protect').addEventListener('click', saveProtectedCopy);
+  $('btn-cert-sign').addEventListener('click', signWithCertificate);
+  $('btn-check-sig').addEventListener('click', checkSignatures);
   $('btn-bates').addEventListener('click', configureBates);
   $('btn-header').addEventListener('click', () => configureHeaderFooter('header'));
   $('btn-footer').addEventListener('click', () => configureHeaderFooter('footer'));
@@ -2920,6 +3826,7 @@ function wireUp() {
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); openSearch(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'p') { e.preventDefault(); printDocument(); return; }
     if (e.key === 'Escape' && !$('search-bar').classList.contains('hidden')) { closeSearch(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); }
     if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.shiftKey && e.key === 'Z'))) { e.preventDefault(); redo(); }
@@ -2954,6 +3861,7 @@ function wireUp() {
   window.api.onMenu('menu:save', () => save(false));
   window.api.onMenu('menu:saveas', () => save(true));
   window.api.onMenu('menu:merge', openMergeDialog);
+  window.api.onMenu('menu:print', printDocument);
 
   wireSignatureModal();
   switchPanel('recent');
@@ -2970,6 +3878,9 @@ function enableTestHooks() {
     runSearchProxy: runSearch, gotoMatch, setToolProxy: setTool,
     searchStateRef: () => searchState,
     pdfjsRef: () => pdfjsLib,
+    printDocument, newFromImages, newBlankDocument, cropPages, clearCrop,
+    compressDocument, findAndReplace, attachFiles, listAttachments, runOcr, pagesNeedingOcr,
+    addStickyNote, compareWithFile, diffWords, signWithCertificate, checkSignatures,
     extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
     applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
     beginTextEdit, applyTextEditsPermanently, hasTextEdits, groupTextLines,

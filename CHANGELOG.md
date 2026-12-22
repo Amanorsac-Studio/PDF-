@@ -1,5 +1,49 @@
 # Changelog
 
+## v1.2.0
+
+Closes the gaps that made this an editor only for PDFs that were already
+text, and only for people who never needed to print or create one.
+
+### Added
+- **Printing.** Was simply absent. The finished PDF goes to the system print
+  dialog via the browser viewer, so the interface is not what gets printed.
+- **OCR for scanned documents.** Pages with no extractable text are recognised
+  and the words written back as an invisible layer over the picture, so scans
+  become searchable, copyable and exportable. Tesseract and the English data are
+  bundled, so it runs offline like everything else.
+- **Create PDFs** from images or as blank Letter/A4 pages. The app previously
+  could only edit a PDF that already existed.
+- **Certificate-based digital signatures** (PKCS#12). Independently verified:
+  the signature covers the whole file, the digest matches, it verifies against
+  the certificate, and altering a byte breaks it. Distinct from the Sign tool,
+  which places a drawn image and proves nothing.
+- **Compress**, in two levels. Light repacks the structure and keeps text
+  selectable; strong re-renders pages as JPEG. On a scan-like document strong
+  took 17.7 MB to 299 KB. Neither writes a file when the saving is under 1%.
+- **Radio buttons and list boxes** in forms. Previously only text, checkbox and
+  dropdown were handled, so a form with radio groups partly failed in silence.
+- **Crop pages**, by setting the CropBox rather than deleting content.
+- **Drag-and-drop page reordering** in the thumbnail panel.
+- **Find and replace**, routed through the text editor.
+- **Sticky notes**, written as real PDF annotations other readers can open.
+- **Compare two documents**, as a word-level diff of the extracted text.
+- **File attachments**, embedded in the document and listable.
+- **Accessibility**: the interface previously carried no ARIA at all. Adds
+  landmark roles, labels, selected and pressed state, a live status region and a
+  visible keyboard focus ring.
+
+### Fixed
+- Compression made files larger: it rendered at a fixed 110 dpi, which enlarges
+  a page already sized to its own image. It now never scales a page up.
+- OCR produced a file with no text: tesseract.js 7 nests word boxes inside
+  blocks and returns none by default.
+
+### Not included
+- **PDF/A** conversion. Conformance requires an embedded ICC colour profile that
+  this build cannot ship, and declaring conformance a validator would reject is
+  worse than not offering it.
+
 ## v1.1.0
 
 Reading, document operations, conversion, protection and text editing.

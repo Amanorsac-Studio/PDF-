@@ -67,6 +67,34 @@
       }
       return { filePath: f.name, fmt, dataB64: btoa(bin) };
     },
+    printPdf: async (bytes) => {
+      // Hand the PDF to the browser's own viewer, which owns the print dialog.
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+      const w = window.open(url);
+      if (w) setTimeout(() => { try { w.print(); } catch (e) {} }, 900);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      return { ok: !!w, reason: w ? '' : 'popup blocked' };
+    },
+    openImages: async () => {
+      const files = await pickFile('image/png,image/jpeg', true);
+      if (!files) return null;
+      return Promise.all(files.map(async f => ({
+        filePath: f.name,
+        fmt: f.type === 'image/png' ? 'png' : 'jpg',
+        bytes: new Uint8Array(await f.arrayBuffer())
+      })));
+    },
+    openAnyFiles: async () => {
+      const files = await pickFile('*/*', true);
+      if (!files) return null;
+      return Promise.all(files.map(async f => ({
+        filePath: f.name, name: f.name, bytes: new Uint8Array(await f.arrayBuffer())
+      })));
+    },
+    signWithCertificate: async () => {
+      alert('Digital signing is only available in the desktop app.');
+      return { cancelled: true };
+    },
     // Desktop-only capabilities: say so plainly rather than failing obscurely.
     chooseFolder: async () => {
       alert('Saving a folder of files is only available in the desktop app.');

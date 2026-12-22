@@ -38,6 +38,12 @@ html = html.replace(
   '<script src="../../node_modules/pdf-lib/dist/pdf-lib.min.js"></script>',
   '<script src="vendor/pdf-lib.min.js"></script>\n  <script src="api-shim.js"></script>'
 );
+// OCR carries ~14 MB of training data, well past what belongs in an extension,
+// so it stays a desktop feature. The app already handles Tesseract being absent.
+html = html.replace(
+  /\s*<script src="\.\.\/\.\.\/node_modules\/tesseract\.js\/dist\/tesseract\.min\.js"><\/script>/,
+  ''
+);
 fs.writeFileSync(path.join(out, 'editor.html'), html);
 
 // ---- manifest ----
@@ -135,6 +141,34 @@ fs.writeFileSync(path.join(out, 'api-shim.js'), `// Browser implementations of t
         bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
       }
       return { filePath: f.name, fmt, dataB64: btoa(bin) };
+    },
+    printPdf: async (bytes) => {
+      // Hand the PDF to the browser's own viewer, which owns the print dialog.
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+      const w = window.open(url);
+      if (w) setTimeout(() => { try { w.print(); } catch (e) {} }, 900);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      return { ok: !!w, reason: w ? '' : 'popup blocked' };
+    },
+    openImages: async () => {
+      const files = await pickFile('image/png,image/jpeg', true);
+      if (!files) return null;
+      return Promise.all(files.map(async f => ({
+        filePath: f.name,
+        fmt: f.type === 'image/png' ? 'png' : 'jpg',
+        bytes: new Uint8Array(await f.arrayBuffer())
+      })));
+    },
+    openAnyFiles: async () => {
+      const files = await pickFile('*/*', true);
+      if (!files) return null;
+      return Promise.all(files.map(async f => ({
+        filePath: f.name, name: f.name, bytes: new Uint8Array(await f.arrayBuffer())
+      })));
+    },
+    signWithCertificate: async () => {
+      alert('Digital signing is only available in the desktop app.');
+      return { cancelled: true };
     },
     // Desktop-only capabilities: say so plainly rather than failing obscurely.
     chooseFolder: async () => {

@@ -4,22 +4,44 @@ Fast, simple PDF editor for **Windows**, **macOS**, and **Chrome** (browser exte
 
 ## Features
 
-- Open and view PDFs — continuous scroll, page thumbnails, zoom 40-300%, dark mode
-- **Select and copy text**, Ctrl+F search, bookmark/outline navigation
-- **Edit existing text** — click a line and rewrite it
-- Annotate: text, images, pen, highlighter, rectangles, ellipses, eraser, undo/redo
-- Sign with a drawn signature; add text watermarks
-- **Fill PDF forms** (text, checkbox, dropdown) without flattening them
-- Organize: rotate, delete, reorder, extract, split, insert pages, merge PDFs
-- **Convert** to Word (.docx), RTF, plain text, or page images
-- **Protect**: true redaction, password-protected export, Bates numbering, headers/footers
-- Everything runs locally. No account, no upload, no telemetry.
+**Read** — continuous scroll, thumbnails, zoom 40-300%, dark mode, text selection
+and copy, Ctrl+F search, bookmark navigation, printing.
+
+**Edit** — add text, images, pen, highlighter, shapes, sticky notes, signatures
+and watermarks; rewrite existing text; find and replace; eraser, undo and redo.
+
+**Organize** — rotate, delete, reorder (drag or buttons), crop, extract, split,
+insert pages, merge PDFs, create new documents from images or blank pages.
+
+**Forms** — fill text fields, checkboxes, dropdowns, radio groups and list boxes,
+without flattening them.
+
+**Convert** — Word (.docx), RTF, plain text, page images; compress in two levels;
+OCR scanned documents into searchable text.
+
+**Protect** — true redaction, password-protected export, certificate-based digital
+signatures, Bates numbering, headers and footers.
+
+**Compare** two documents, and attach files to one.
+
+Everything runs locally. No account, no upload, no telemetry.
 
 Shortcuts: `V` select · `T` text · `D` draw · `H` highlight · `Ctrl+F` find ·
-`Ctrl+Z/Y` undo/redo · `Ctrl+O/S` open/save · `Delete` remove selected.
+`Ctrl+P` print · `Ctrl+Z/Y` undo/redo · `Ctrl+O/S` open/save · `Delete` remove.
 
-> The Sign tool places a hand-drawn e-signature image, not a cryptographic
-> (certificate-based) digital signature.
+> Two kinds of signature. The **Sign** tool places a drawn image, which proves
+> nothing. **Digital Signature** writes a PKCS#7 signature from your own PKCS#12
+> certificate, which a reader checks to establish who signed and whether the file
+> changed since.
+
+## What this does not do
+
+- **PDF/A conversion.** Conformance requires an embedded ICC colour profile this
+  build cannot ship, and a file that merely declares PDF/A would fail validation.
+- **Layout-faithful Word conversion.** Text and headings are recovered; columns,
+  tables and page layout are not.
+- **OCR beyond English**, and very large display type is recognised less reliably
+  than body text.
 
 ## Editing existing text, honestly
 

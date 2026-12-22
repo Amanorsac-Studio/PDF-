@@ -396,3 +396,26 @@ body.dark #doc-banner.danger { background: #3d1f1f; color: #f3b0b0; border-botto
 }
 .anno-layer.tool-edittext { cursor: text; }
 .anno-layer.tool-redact { cursor: crosshair; }
+
+/* Thumbnail drag-to-reorder */
+.thumb.dragging { opacity: 0.4; }
+.thumb.drop-target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.thumb { transition: none; }
+
+/* Visible keyboard focus everywhere */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible,
+.thumb:focus-visible,
+.recent-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Compare report */
+.compare-report {
+  font-family: "Consolas", "SFMono-Regular", monospace;
+  font-size: 11px; line-height: 1.5; white-space: pre-wrap;
+  word-break: break-word; color: var(--text); margin: 0;
+}
