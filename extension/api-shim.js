@@ -67,6 +67,28 @@
       }
       return { filePath: f.name, fmt, dataB64: btoa(bin) };
     },
+    // Desktop-only capabilities: say so plainly rather than failing obscurely.
+    chooseFolder: async () => {
+      alert('Saving a folder of files is only available in the desktop app.');
+      return null;
+    },
+    writeMany: async () => { throw new Error('Not available in the browser'); },
+    savePdfProtected: async () => {
+      alert('Password protection is only available in the desktop app.');
+      return null;
+    },
+    exportDoc: async (format, blocks, suggestedName) => {
+      // The browser build has no OOXML writer, so it exports the text instead.
+      const text = blocks.map(b => b.type === 'pagebreak' ? '\f' : b.text).join('\n');
+      const blob = new Blob([text], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = suggestedName.replace(/\.(docx|rtf)$/i, '.txt');
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      return a.download;
+    },
     onMenu: () => {},
     onOpenPath: (cb) => { openPathCb = cb; }
   };

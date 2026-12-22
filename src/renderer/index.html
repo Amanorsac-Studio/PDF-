@@ -13,6 +13,7 @@
     </div>
     <nav id="tabs">
       <button class="tab active" data-tab="home">Home</button>
+      <button class="tab" data-tab="edit">Edit</button>
       <button class="tab" data-tab="organize">Organize</button>
       <button class="tab" data-tab="convert">Convert</button>
       <button class="tab" data-tab="form">Form</button>
@@ -48,6 +49,12 @@
           <option value="32">32</option><option value="48">48</option>
         </select>
       </label>
+    </div>
+
+    <div class="ribbon-row hidden" id="ribbon-edit">
+      <button id="tool-edittext" class="rtool tool" title="Click a line of text to rewrite it" disabled><span class="ri">✏️</span> Edit Text</button>
+      <button id="btn-apply-textedits" class="rtool" disabled><span class="ri">🔒</span> Apply Permanently…</button>
+      <span id="edit-info" class="rlabel" style="max-width:430px">Replacements are redrawn in an embedded font. Until applied permanently the original characters remain in the file.</span>
     </div>
 
     <div class="ribbon-row hidden" id="ribbon-organize">

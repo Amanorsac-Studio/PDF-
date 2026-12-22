@@ -392,15 +392,19 @@ async function renderPage(pageIdx) {
   await page.render({ canvasContext: ctx, viewport }).promise;
 
   // Selectable, searchable text sits above the raster but below the annotation canvas.
+  let textLines = [];
   try {
     const textContent = await page.getTextContent();
     const layer = new TextLayer({ textContentSource: textContent, container: textLayerDiv, viewport });
     await layer.render();
+    // Keep the positioned runs: the text editor needs their geometry and font
+    // family to put an edit box over the right line.
+    textLines = groupTextLines(textContent);
   } catch (e) {
     console.warn(`Text layer failed on page ${pageIdx + 1}:`, e.message);
   }
 
-  pageViews[pageIdx] = { container, pdfCanvas, annoCanvas, textLayerDiv, formLayer, viewport, page };
+  pageViews[pageIdx] = { container, pdfCanvas, annoCanvas, textLayerDiv, formLayer, viewport, page, textLines };
   applyToolPointerEvents(pageIdx);
   drawAnnotations(pageIdx);
   attachPageEvents(pageIdx);
@@ -789,7 +793,7 @@ function annoBBoxView(view, a) {
     corners = [map(a.x, a.y), map(a.x + w, a.y + a.size)];
   } else if (a.type === 'rect' || a.type === 'ellipse') {
     corners = [map(a.x1, a.y1), map(a.x2, a.y2)];
-  } else if (a.type === 'image') {
+  } else if (a.type === 'image' || a.type === 'textedit') {
     corners = [map(a.x, a.y), map(a.x + a.w, a.y + a.h)];
   } else {
     corners = a.points.map(p => map(p.x, p.y));
@@ -830,6 +834,17 @@ function drawAnnotations(pageIdx, temp = null) {
         ctx.ellipse(b.x + b.w / 2, b.y + b.h / 2, b.w / 2, b.h / 2, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
+    } else if (a.type === 'textedit') {
+      const b = annoBBoxView(view, a);
+      ctx.globalAlpha = 1;
+      // Cover the original line, then draw the replacement on the same baseline.
+      ctx.fillStyle = a.bg || '#ffffff';
+      ctx.fillRect(b.x - 1, b.y - 1, b.w + 2, b.h + 2);
+      const css = cssFontFor(a.family, a.bold);
+      ctx.fillStyle = a.color || '#000000';
+      ctx.font = `${css.weight} ${a.size * state.zoom}px ${css.stack}`;
+      const base = toView({ x: a.x, y: a.y });
+      ctx.fillText(a.text, base.x, base.y);
     } else if (a.type === 'redact') {
       const b = annoBBoxView(view, a);
       ctx.globalAlpha = 1;
@@ -1006,7 +1021,7 @@ function attachPageEvents(pageIdx) {
       const dy = p.y - dragging.startPdf.y;
       const anno = state.pages[pageIdx].annotations[state.selected.annoIdx];
       const o = dragging.orig;
-      if (anno.type === 'text' || anno.type === 'image') {
+      if (anno.type === 'text' || anno.type === 'image' || anno.type === 'textedit') {
         anno.x = o.x + dx; anno.y = o.y + dy;
       } else if (anno.type === 'rect' || anno.type === 'ellipse') {
         anno.x1 = o.x1 + dx; anno.y1 = o.y1 + dy;
@@ -1041,6 +1056,7 @@ function attachPageEvents(pageIdx) {
   });
 
   canvas.addEventListener('click', (evt) => {
+    if (state.tool === 'edittext') { beginTextEdit(pageIdx, toPdfPoint(evt)); return; }
     if (state.tool !== 'text') return;
     const rect = canvas.getBoundingClientRect();
     showTextInput(pageIdx, evt.clientX - rect.left, evt.clientY - rect.top);
@@ -1060,7 +1076,7 @@ function hitTest(pageIdx, pdfPt) {
       const minX = Math.min(a.x1, a.x2) - tolerance, maxX = Math.max(a.x1, a.x2) + tolerance;
       const minY = Math.min(a.y1, a.y2) - tolerance, maxY = Math.max(a.y1, a.y2) + tolerance;
       if (pdfPt.x >= minX && pdfPt.x <= maxX && pdfPt.y >= minY && pdfPt.y <= maxY) return i;
-    } else if (a.type === 'image') {
+    } else if (a.type === 'image' || a.type === 'textedit') {
       if (pdfPt.x >= a.x && pdfPt.x <= a.x + a.w && pdfPt.y >= a.y && pdfPt.y <= a.y + a.h) return i;
     } else {
       const tol = tolerance + a.width / 2;
@@ -1325,13 +1341,29 @@ async function drawAnnotationsOnPage(doc, page, entry, font, pageIdx = 0) {
         xScale: Math.abs(a.x2 - a.x1) / 2, yScale: Math.abs(a.y2 - a.y1) / 2,
         borderColor: color, borderWidth: a.width
       });
+    } else if (a.type === 'textedit') {
+      // Cover the original run, then redraw it in a font embedded here, so every
+      // character is available regardless of what the page's own font subset held.
+      const bgc = hexToRgb(a.bg || '#ffffff');
+      page.drawRectangle({
+        x: a.x - 1, y: a.y - 1, width: a.w + 2, height: a.h + 2,
+        color: rgb(bgc.r / 255, bgc.g / 255, bgc.b / 255)
+      });
+      try {
+        const f = await doc.embedFont(standardFontFor(a.family, a.bold));
+        page.drawText(sanitize(a.text), {
+          x: a.x, y: a.y, size: a.size, font: f,
+          color: rgb(c.r / 255, c.g / 255, c.b / 255)
+        });
+      } catch (e) { console.warn('Text edit draw failed:', e.message); }
     } else if (a.type === 'redact') {
       // Cosmetic only on this path: the text underneath is still in the file.
       // Apply Redactions is what actually removes it.
+      const cover = a.coverColor ? hexToRgb(a.coverColor) : { r: 0, g: 0, b: 0 };
       page.drawRectangle({
         x: Math.min(a.x1, a.x2), y: Math.min(a.y1, a.y2),
         width: Math.abs(a.x2 - a.x1), height: Math.abs(a.y2 - a.y1),
-        color: rgb(0, 0, 0)
+        color: rgb(cover.r / 255, cover.g / 255, cover.b / 255)
       });
     } else if (a.type === 'image') {
       try {
@@ -1490,12 +1522,20 @@ async function buildPdfBytes() {
 async function save(as = false) {
   if (!state.originalBytes) return;
 
-  // A normal save paints black boxes over the text; it does not remove it.
-  if (hasRedactions()) {
+  // A normal save covers content; it does not remove it. Say so before writing
+  // a file whose old text is still sitting underneath the new.
+  if (hasRedactions() || hasTextEdits()) {
+    const what = hasRedactions() && hasTextEdits() ? 'redaction marks and text replacements'
+      : hasRedactions() ? 'redaction marks' : 'text replacements';
+    const where = hasRedactions() && !hasTextEdits()
+      ? '“Apply Redactions” in the Protect tab'
+      : hasTextEdits() && !hasRedactions()
+        ? '“Apply Permanently” in the Edit tab'
+        : 'the Apply actions in the Edit and Protect tabs';
     const go = await confirmModal({
-      title: 'Redaction marks are not applied',
-      body: 'This save draws black boxes over the marked areas, but the text underneath stays in the file and can still be extracted. ' +
-            'Use “Apply Redactions” in the Protect tab to remove it permanently.',
+      title: `This save does not remove the covered text`,
+      body: `The ${what} are drawn over the page, but the original characters stay in the file and can still be extracted. ` +
+            `Use ${where} to remove them permanently.`,
       okLabel: 'Save anyway'
     });
     if (!go) return;
@@ -2105,6 +2145,292 @@ async function exportAsText(format) {
   }
 }
 
+// ---------------- Editing existing text ----------------
+//
+// A PDF stores positioned glyph runs drawn with fonts that are usually embedded
+// as subsets: they carry only the glyphs the document already uses. Substituting
+// characters inside such a run is unreliable — the glyph you need is often simply
+// absent, and Identity-H fonts store glyph ids rather than characters, so there is
+// no dependable way back to text. The workable technique, and the one PDF vendors
+// recommend, is to replace the whole run: cover the original and redraw it in a
+// font we embed ourselves, so every character is guaranteed to be available.
+//
+// The consequence, surfaced in the UI rather than hidden: covering is not removal.
+// The original characters stay in the file until the edit is applied as a
+// redaction, which rasterises the page.
+
+// Collect pdf.js text runs into lines with a box in PDF user space.
+function groupTextLines(textContent) {
+  const runs = textContent.items
+    .filter(it => it.str && it.str.trim())
+    .map(it => ({
+      text: it.str,
+      x: it.transform[4],
+      y: it.transform[5],
+      w: it.width || 0,
+      h: Math.abs(it.transform[3]) || it.height || 11,
+      family: (textContent.styles?.[it.fontName]?.fontFamily) || 'sans-serif',
+      bold: /bold|black|heavy|semibold/i.test(it.fontName || '')
+    }));
+
+  runs.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+  const lines = [];
+  for (const r of runs) {
+    const line = lines[lines.length - 1];
+    if (line && Math.abs(line.y - r.y) <= Math.max(2, r.h * 0.5)) {
+      line.runs.push(r);
+      line.y = (line.y + r.y) / 2;
+    } else {
+      lines.push({ y: r.y, runs: [r] });
+    }
+  }
+
+  // Runs sharing a baseline are not always one phrase: side-by-side columns do
+  // too. A gap far wider than a space means separate blocks, and editing one
+  // must not rewrite the other, so split there.
+  const segments = [];
+  for (const line of lines) {
+    line.runs.sort((a, b) => a.x - b.x);
+    let current = [line.runs[0]];
+    for (let i = 1; i < line.runs.length; i++) {
+      const prev = line.runs[i - 1];
+      const r = line.runs[i];
+      const gap = r.x - (prev.x + prev.w);
+      if (gap > Math.max(prev.h * 2.5, 24)) {
+        segments.push({ y: line.y, runs: current });
+        current = [r];
+      } else {
+        current.push(r);
+      }
+    }
+    segments.push({ y: line.y, runs: current });
+  }
+
+  return segments.map((seg) => {
+    const first = seg.runs[0];
+    const last = seg.runs[seg.runs.length - 1];
+    let text = '';
+    let prev = null;
+    for (const r of seg.runs) {
+      if (prev) {
+        const gap = r.x - (prev.x + prev.w);
+        if (gap > Math.max(1, prev.h * 0.22) && !/\s$/.test(text) && !/^\s/.test(r.text)) text += ' ';
+      }
+      text += r.text;
+      prev = r;
+    }
+    const h = Math.max(...seg.runs.map(r => r.h));
+    return {
+      text,
+      x: first.x,
+      y: seg.y,
+      w: (last.x + last.w) - first.x,
+      h,
+      size: h,
+      family: first.family,
+      bold: seg.runs.every(r => r.bold)
+    };
+  }).filter(l => l.text);
+}
+
+// Which line sits under this point, in PDF user space.
+function textLineAt(pageIdx, pt) {
+  const view = pageViews[pageIdx];
+  if (!view || !view.textLines) return null;
+  for (const line of view.textLines) {
+    const pad = line.h * 0.3;
+    if (pt.x >= line.x - pad && pt.x <= line.x + line.w + pad &&
+        pt.y >= line.y - pad && pt.y <= line.y + line.h + pad) {
+      return line;
+    }
+  }
+  return null;
+}
+
+// Read the page colours around a line so the cover blends in and the replacement
+// keeps the original ink colour, instead of assuming black on white.
+function sampleLineColours(pageIdx, line) {
+  const view = pageViews[pageIdx];
+  const fallback = { bg: '#ffffff', fg: '#000000' };
+  if (!view) return fallback;
+  try {
+    const dpr = window.devicePixelRatio || 1;
+    const ctx = view.pdfCanvas.getContext('2d', { willReadFrequently: true });
+    const [vx1, vy1] = view.viewport.convertToViewportPoint(line.x, line.y + line.h);
+    const [vx2, vy2] = view.viewport.convertToViewportPoint(line.x + line.w, line.y);
+    const x = Math.min(vx1, vx2) * dpr;
+    const y = Math.min(vy1, vy2) * dpr;
+    const w = Math.max(4, Math.abs(vx2 - vx1) * dpr);
+    const h = Math.max(4, Math.abs(vy2 - vy1) * dpr);
+
+    const data = ctx.getImageData(
+      Math.max(0, Math.floor(x - 2)), Math.max(0, Math.floor(y - 2)),
+      Math.min(view.pdfCanvas.width - 1, Math.ceil(w + 4)),
+      Math.min(view.pdfCanvas.height - 1, Math.ceil(h + 4))
+    ).data;
+
+    // Lightest pixel reads as the background, darkest as the ink.
+    let light = [0, 0, 0], lightL = -1, dark = [255, 255, 255], darkL = 256;
+    for (let i = 0; i < data.length; i += 4) {
+      const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (l > lightL) { lightL = l; light = [r, g, b]; }
+      if (l < darkL) { darkL = l; dark = [r, g, b]; }
+    }
+    const hex = ([r, g, b]) =>
+      '#' + [r, g, b].map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
+    return { bg: hex(light), fg: hex(dark) };
+  } catch {
+    return fallback;
+  }
+}
+
+// pdf.js reports a generic family; map it onto a base-14 face we can embed.
+function standardFontFor(family, bold) {
+  const f = String(family || '').toLowerCase();
+  if (f.includes('mono') || f.includes('courier')) {
+    return bold ? StandardFonts.CourierBold : StandardFonts.Courier;
+  }
+  if (f.includes('serif') && !f.includes('sans')) {
+    return bold ? StandardFonts.TimesRomanBold : StandardFonts.TimesRoman;
+  }
+  return bold ? StandardFonts.HelveticaBold : StandardFonts.Helvetica;
+}
+
+function cssFontFor(family, bold) {
+  const f = String(family || '').toLowerCase();
+  const stack = f.includes('mono') || f.includes('courier') ? 'Courier New, monospace'
+    : (f.includes('serif') && !f.includes('sans')) ? 'Times New Roman, serif'
+    : 'Helvetica, Arial, sans-serif';
+  return { stack, weight: bold ? '700' : '400' };
+}
+
+let activeTextEdit = null;
+
+function beginTextEdit(pageIdx, pdfPt) {
+  const line = textLineAt(pageIdx, pdfPt);
+  if (!line) {
+    setStatus('No editable text there — click directly on a line of text');
+    return;
+  }
+  closeTextEdit();
+
+  const view = pageViews[pageIdx];
+  const colours = sampleLineColours(pageIdx, line);
+  const [vx, vy] = view.viewport.convertToViewportPoint(line.x, line.y + line.h);
+  const css = cssFontFor(line.family, line.bold);
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.id = 'text-edit-box';
+  input.value = line.text;
+  input.style.left = `${vx}px`;
+  input.style.top = `${vy}px`;
+  input.style.width = `${Math.max(60, line.w * state.zoom + 24)}px`;
+  input.style.height = `${line.h * state.zoom * 1.5}px`;
+  input.style.fontSize = `${line.size * state.zoom}px`;
+  input.style.fontFamily = css.stack;
+  input.style.fontWeight = css.weight;
+  input.style.color = colours.fg;
+  input.style.background = colours.bg;
+  view.container.appendChild(input);
+  setTimeout(() => { input.focus(); input.select(); }, 0);
+
+  activeTextEdit = { pageIdx, line, colours, input };
+
+  let committed = false;
+  const commit = () => {
+    // Enter commits and removes the box, which fires blur and would commit again.
+    if (committed) return;
+    committed = true;
+    const next = input.value;
+    const edit = activeTextEdit;
+    closeTextEdit();
+    if (!edit || next === edit.line.text) return;
+
+    state.pages[edit.pageIdx].annotations.push({
+      type: 'textedit',
+      x: edit.line.x, y: edit.line.y, w: edit.line.w, h: edit.line.h,
+      size: edit.line.size,
+      text: next,
+      original: edit.line.text,
+      color: edit.colours.fg,
+      bg: edit.colours.bg,
+      family: edit.line.family,
+      bold: edit.line.bold
+    });
+    state.undoStack.push({
+      action: 'add', pageIdx: edit.pageIdx,
+      annoIdx: state.pages[edit.pageIdx].annotations.length - 1
+    });
+    markDirty();
+    updateToolbar();
+    drawAnnotations(edit.pageIdx);
+    setStatus('Text replaced — the original characters stay in the file until you apply it as a redaction');
+  };
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') commit();
+    if (e.key === 'Escape') closeTextEdit();
+    e.stopPropagation();
+  });
+  input.addEventListener('blur', commit);
+}
+
+function closeTextEdit() {
+  const el = $('text-edit-box');
+  if (el && el.parentNode) el.parentNode.removeChild(el);
+  activeTextEdit = null;
+}
+
+function hasTextEdits() {
+  return state.pages.some(p => p.annotations.some(a => a.type === 'textedit'));
+}
+
+// Turn every text replacement into a redaction too, so the original characters
+// are genuinely removed rather than merely covered.
+async function applyTextEditsPermanently() {
+  const edits = [];
+  state.pages.forEach((p, i) => {
+    p.annotations.filter(a => a.type === 'textedit').forEach(a => edits.push({ i, a }));
+  });
+  if (!edits.length) { setStatus('No text replacements to apply'); return; }
+
+  const ok = await confirmModal({
+    title: 'Apply text replacements permanently',
+    body: `${edits.length} replacement${edits.length === 1 ? '' : 's'} will be burned in and the original text removed. ` +
+          'The affected pages become flattened images, so they stop being selectable text. This cannot be undone in the saved file.',
+    okLabel: 'Apply and save a copy'
+  });
+  if (!ok) return;
+
+  // A redaction over each replaced line makes the rasteriser remove the original;
+  // the replacement text is drawn back on top afterwards.
+  const added = [];
+  for (const { i, a } of edits) {
+    const pad = a.h * 0.25;
+    const mark = {
+      type: 'redact', __fromTextEdit: true,
+      x1: a.x - pad, y1: a.y - pad,
+      x2: a.x + a.w + pad, y2: a.y + a.h + pad,
+      coverColor: a.bg
+    };
+    state.pages[i].annotations.push(mark);
+    added.push({ i, mark });
+  }
+
+  try {
+    await applyRedactionsAndSave({ skipConfirm: true });
+  } finally {
+    // The marks were scaffolding for the export only.
+    for (const { i, mark } of added) {
+      const idx = state.pages[i].annotations.indexOf(mark);
+      if (idx >= 0) state.pages[i].annotations.splice(idx, 1);
+    }
+    drawAnnotations(state.currentPage);
+  }
+}
+
 // ---------------- Headers, footers and Bates numbering ----------------
 
 // Tokens resolved per page when the stamp is drawn.
@@ -2233,12 +2559,12 @@ function redactedPageIndices() {
 // be sure it is gone is to discard the page's real content: each redacted page
 // is re-rendered to an image with the boxes burned in, and that image replaces
 // the page. Redacted pages therefore stop being searchable text.
-async function applyRedactionsAndSave() {
+async function applyRedactionsAndSave({ skipConfirm = false } = {}) {
   if (!state.pages.length) return;
   const pages = redactedPageIndices();
   if (!pages.length) { setStatus('Nothing marked for redaction'); return; }
 
-  const ok = await confirmModal({
+  const ok = skipConfirm || await confirmModal({
     title: 'Apply redactions',
     body: `${pages.length} page${pages.length === 1 ? '' : 's'} will be replaced by a flattened image with the marked areas blacked out. ` +
           'The text underneath is permanently removed, and those pages stop being selectable text. This cannot be undone in the saved file.',
@@ -2291,8 +2617,9 @@ async function applyRedactionsAndSave() {
         const ctx = canvas.getContext('2d');
         await page.render({ canvasContext: ctx, viewport }).promise;
 
-        ctx.fillStyle = '#000000';
         for (const r of redactions) {
+          // Text replacements cover with the page colour, not black.
+          ctx.fillStyle = r.coverColor || '#000000';
           const [ax, ay] = viewport.convertToViewportPoint(Math.min(r.x1, r.x2), Math.max(r.y1, r.y2));
           const [bx, by] = viewport.convertToViewportPoint(Math.max(r.x1, r.x2), Math.min(r.y1, r.y2));
           ctx.fillRect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay));
@@ -2425,12 +2752,13 @@ function updateToolbar() {
    'btn-delete-page', 'btn-watermark', 'btn-sign2', 'btn-insert-blank', 'btn-extract',
    'btn-split', 'btn-insert-pdf', 'btn-export-images',
    'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
-   'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer']
+   'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
   const marked = has && hasRedactions();
   $('btn-apply-redactions').disabled = !marked;
+  $('btn-apply-textedits').disabled = !(has && hasTextEdits());
   $('protect-info').textContent = marked
     ? 'Marked areas are only removed by “Apply Redactions”; a normal save just paints over them.'
     : '';
@@ -2451,7 +2779,7 @@ function setTool(tool) {
 
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
-  ['home', 'organize', 'convert', 'form', 'protect', 'tools'].forEach(n =>
+  ['home', 'edit', 'organize', 'convert', 'form', 'protect', 'tools'].forEach(n =>
     $(`ribbon-${n}`).classList.toggle('hidden', n !== name));
 }
 
@@ -2546,6 +2874,8 @@ function wireUp() {
   $('btn-to-txt').addEventListener('click', () => exportAsText('txt'));
   $('btn-to-images').addEventListener('click', exportPagesAsImages);
   $('tool-redact').addEventListener('click', () => setTool('redact'));
+  $('tool-edittext').addEventListener('click', () => setTool('edittext'));
+  $('btn-apply-textedits').addEventListener('click', applyTextEditsPermanently);
   $('btn-apply-redactions').addEventListener('click', applyRedactionsAndSave);
   $('btn-protect').addEventListener('click', saveProtectedCopy);
   $('btn-bates').addEventListener('click', configureBates);
@@ -2642,6 +2972,8 @@ function enableTestHooks() {
     pdfjsRef: () => pdfjsLib,
     extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
     applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
+    beginTextEdit, applyTextEditsPermanently, hasTextEdits, groupTextLines,
+    pageViewsRef: () => pageViews, saveProxy: save,
     parsePageRange, extractPages, splitIntoFiles, insertPagesFromFile,
     insertBlankPage, exportPagesAsImages };
 }

@@ -1,8 +1,8 @@
 {
   "name": "quickpdf",
   "productName": "QuickPDF Editor",
-  "version": "1.0.0",
-  "description": "Fast, simple PDF editor for Windows and macOS",
+  "version": "1.1.0",
+  "description": "Local-first PDF editor: annotate, edit text, fill forms, redact, convert and organise",
   "main": "src/main.js",
   "author": "amanorsac",
   "license": "UNLICENSED",

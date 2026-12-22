@@ -4,25 +4,38 @@ Fast, simple PDF editor for **Windows**, **macOS**, and **Chrome** (browser exte
 
 ## Features
 
-- 📂 Open and view PDFs — continuous scroll, page thumbnails, zoom 40–300%
-- 🅣 **Add text** anywhere on a page (color + size)
-- 🖼 **Insert images** (PNG/JPG), drag to position
-- ✏️ **Freehand draw**, 🖍 **highlight**, ▭ **rectangle**, ◯ **ellipse**
-- ✒️ **Sign** — draw your signature and place it on the page (e-signature stamp)
-- 📝 **Fill PDF forms** — text fields, checkboxes, dropdowns (AcroForm); values are baked in on save
-- 💧 **Watermark** — diagonal text watermark across all pages
-- ◫ **Eraser** + select/move/delete annotations, full undo/redo
-- ⟲⟳ Rotate, 🗑 delete, ⬆⬇ reorder pages
-- 🧩 **Merge** multiple PDFs into one
-- 🕘 Recent files with ⭐ starring
-- 🌙 **Dark mode**
-- 💾 Save / Save As / Export — edits are baked into a real PDF
+- Open and view PDFs — continuous scroll, page thumbnails, zoom 40-300%, dark mode
+- **Select and copy text**, Ctrl+F search, bookmark/outline navigation
+- **Edit existing text** — click a line and rewrite it
+- Annotate: text, images, pen, highlighter, rectangles, ellipses, eraser, undo/redo
+- Sign with a drawn signature; add text watermarks
+- **Fill PDF forms** (text, checkbox, dropdown) without flattening them
+- Organize: rotate, delete, reorder, extract, split, insert pages, merge PDFs
+- **Convert** to Word (.docx), RTF, plain text, or page images
+- **Protect**: true redaction, password-protected export, Bates numbering, headers/footers
+- Everything runs locally. No account, no upload, no telemetry.
 
-Shortcuts: `V` select · `T` text · `D` draw · `H` highlight · `Ctrl+Z/Y` undo/redo · `Ctrl+O/S` open/save · `Delete` remove selected.
+Shortcuts: `V` select · `T` text · `D` draw · `H` highlight · `Ctrl+F` find ·
+`Ctrl+Z/Y` undo/redo · `Ctrl+O/S` open/save · `Delete` remove selected.
 
-> Note on signing: the Sign tool places a hand-drawn e-signature stamp. It is not a
-> cryptographic (certificate-based) digital signature — that requires a signing
-> certificate (PKCS#12) and is on the roadmap.
+> The Sign tool places a hand-drawn e-signature image, not a cryptographic
+> (certificate-based) digital signature.
+
+## Editing existing text, honestly
+
+A PDF stores positioned glyph runs drawn with fonts that are normally embedded as
+*subsets* — they carry only the glyphs the document already uses. Substituting
+characters inside such a run is unreliable: the glyph you need is often simply
+absent, and Identity-H fonts store glyph ids rather than characters, so there is no
+dependable way back to text.
+
+So QuickPDF replaces the whole run instead. It covers the original line and redraws
+it in a font the app embeds, which guarantees every character is available. The
+consequence is stated in the UI rather than hidden: **covering is not removing**. A
+normal save warns that the original characters are still in the file; "Apply
+Permanently" in the Edit tab removes them by rasterising the affected pages.
+
+The same distinction governs redaction, which is why Apply Redactions exists.
 
 ## Save fidelity — how your document is preserved
 
@@ -113,6 +126,8 @@ In the extension, "Save/Export" downloads the edited PDF (browsers can't overwri
 | pdf-lib | Editing: annotations, form fill/flatten, page ops, merge, save |
 | `src/renderer/` | Shared UI — identical code drives desktop and extension |
 | `extension/api-shim.js` | Browser replacements for the desktop file APIs |
+| `src/doc-writers.js` | OOXML/RTF/text writers for the Convert tab, built with zlib |
+| `@cantoo/pdf-lib` | Encryption only, in the main process — pdf-lib cannot write encrypted files |
 
 Annotations are stored in PDF user-space coordinates (via pdf.js viewport transforms),
 so they survive zoom and page rotation and map 1:1 into pdf-lib when saving.

@@ -1,4 +1,5 @@
 import * as pdfjsLib from './vendor/pdf.mjs';
+import { TextLayer } from '../../node_modules/pdfjs-dist/build/pdf.mjs';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   './vendor/pdf.worker.mjs',
@@ -28,6 +29,9 @@ const state = {
   docFlags: { encrypted: false, hasXfa: false, hasSignatures: false, pdfLibUsable: true },
   originalOrder: [],     // srcIndex order at load time, to detect structure changes
   watermark: null,       // { text }
+  header: null,          // { left, center, right, size }
+  footer: null,
+  bates: null,           // { prefix, start, digits, align, position, size }
   currentPage: 0,
   zoom: 1.0,
   tool: 'select',
@@ -37,7 +41,8 @@ const state = {
   undoStack: [],
   redoStack: [],
   dirty: false,
-  panel: 'recent'
+  panel: 'recent',
+  outline: []
 };
 
 const pageViews = []; // { container, pdfCanvas, annoCanvas, formLayer, viewport, page }
@@ -200,6 +205,7 @@ async function loadPdf(filePath, arrayBuffer) {
     }
 
     await loadFormFields();
+    await loadOutline();
 
     $('empty-state')?.remove();
     await renderAll();
@@ -367,10 +373,16 @@ async function renderPage(pageIdx) {
   };
   const pdfCanvas = mk('pdf-layer');
   const annoCanvas = mk(`anno-layer tool-${state.tool}`);
+  const textLayerDiv = document.createElement('div');
+  textLayerDiv.className = 'text-layer';
+  textLayerDiv.style.width = `${viewport.width}px`;
+  textLayerDiv.style.height = `${viewport.height}px`;
+  textLayerDiv.style.setProperty('--scale-factor', String(viewport.scale));
   const formLayer = document.createElement('div');
   formLayer.className = `form-layer${state.formMode ? ' on' : ''}`;
 
   container.appendChild(pdfCanvas);
+  container.appendChild(textLayerDiv);
   container.appendChild(annoCanvas);
   container.appendChild(formLayer);
   viewer.appendChild(container);
@@ -379,9 +391,243 @@ async function renderPage(pageIdx) {
   ctx.scale(dpr, dpr);
   await page.render({ canvasContext: ctx, viewport }).promise;
 
-  pageViews[pageIdx] = { container, pdfCanvas, annoCanvas, formLayer, viewport, page };
+  // Selectable, searchable text sits above the raster but below the annotation canvas.
+  let textLines = [];
+  try {
+    const textContent = await page.getTextContent();
+    const layer = new TextLayer({ textContentSource: textContent, container: textLayerDiv, viewport });
+    await layer.render();
+    // Keep the positioned runs: the text editor needs their geometry and font
+    // family to put an edit box over the right line.
+    textLines = groupTextLines(textContent);
+  } catch (e) {
+    console.warn(`Text layer failed on page ${pageIdx + 1}:`, e.message);
+  }
+
+  pageViews[pageIdx] = { container, pdfCanvas, annoCanvas, textLayerDiv, formLayer, viewport, page, textLines };
+  applyToolPointerEvents(pageIdx);
   drawAnnotations(pageIdx);
   attachPageEvents(pageIdx);
+  if (searchState.query) highlightPage(pageIdx);
+}
+
+// ---------------- Text layer, search, outline ----------------
+
+// In Select mode the annotation canvas stops intercepting so the text layer can
+// receive the drag; annotation hits are caught on the container first instead.
+function applyToolPointerEvents(pageIdx) {
+  const view = pageViews[pageIdx];
+  if (!view) return;
+  const selectMode = state.tool === 'select';
+  view.annoCanvas.style.pointerEvents = selectMode ? 'none' : 'auto';
+  view.textLayerDiv.classList.toggle('selectable', selectMode);
+}
+
+function applyToolPointerEventsAll() {
+  for (let i = 0; i < pageViews.length; i++) applyToolPointerEvents(i);
+}
+
+const searchState = {
+  query: '',
+  caseSensitive: false,
+  matches: [],      // { pageIdx, spanIdx, start, end }
+  current: -1
+};
+
+// Flatten a page's text spans into one string plus an index back to the span
+// each character came from, so a match spanning spans can still be highlighted.
+function pageTextIndex(pageIdx) {
+  const view = pageViews[pageIdx];
+  if (!view) return null;
+  const spans = [...view.textLayerDiv.querySelectorAll('span')]
+    .filter(s => !s.classList.contains('search-hit'));
+  let text = '';
+  const map = [];
+  spans.forEach((span, spanIdx) => {
+    const t = span.textContent || '';
+    for (let i = 0; i < t.length; i++) map.push({ spanIdx, offset: i });
+    text += t;
+  });
+  return { spans, text, map };
+}
+
+function clearHighlights(pageIdx) {
+  const view = pageViews[pageIdx];
+  if (!view) return;
+  view.textLayerDiv.querySelectorAll('span').forEach((span) => {
+    if (span.querySelector('mark')) span.textContent = span.textContent;
+  });
+}
+
+function highlightPage(pageIdx) {
+  const view = pageViews[pageIdx];
+  if (!view || !searchState.query) return;
+  clearHighlights(pageIdx);
+
+  const idx = pageTextIndex(pageIdx);
+  if (!idx || !idx.text) return;
+
+  const hay = searchState.caseSensitive ? idx.text : idx.text.toLowerCase();
+  const needle = searchState.caseSensitive ? searchState.query : searchState.query.toLowerCase();
+  if (!needle) return;
+
+  // Collect the character ranges each span needs marked.
+  const perSpan = new Map();
+  let from = 0;
+  while (true) {
+    const at = hay.indexOf(needle, from);
+    if (at === -1) break;
+    for (let c = at; c < at + needle.length; c++) {
+      const m = idx.map[c];
+      if (!m) continue;
+      if (!perSpan.has(m.spanIdx)) perSpan.set(m.spanIdx, []);
+      perSpan.get(m.spanIdx).push(m.offset);
+    }
+    from = at + needle.length;
+  }
+
+  for (const [spanIdx, offsets] of perSpan) {
+    const span = idx.spans[spanIdx];
+    if (!span) continue;
+    const t = span.textContent || '';
+    const hit = new Set(offsets);
+    const frag = document.createDocumentFragment();
+    let buf = '';
+    let marking = false;
+    const flush = () => {
+      if (!buf) return;
+      if (marking) {
+        const m = document.createElement('mark');
+        m.className = 'search-hit';
+        m.textContent = buf;
+        frag.appendChild(m);
+      } else {
+        frag.appendChild(document.createTextNode(buf));
+      }
+      buf = '';
+    };
+    for (let i = 0; i < t.length; i++) {
+      const on = hit.has(i);
+      if (on !== marking) { flush(); marking = on; }
+      buf += t[i];
+    }
+    flush();
+    span.textContent = '';
+    span.appendChild(frag);
+  }
+}
+
+async function runSearch(query) {
+  searchState.query = query;
+  searchState.matches = [];
+  searchState.current = -1;
+
+  if (!query || !state.pdfDoc) {
+    for (let i = 0; i < pageViews.length; i++) clearHighlights(i);
+    updateSearchUI();
+    return;
+  }
+
+  // Count matches across the whole document, not just rendered pages.
+  const needle = searchState.caseSensitive ? query : query.toLowerCase();
+  for (let i = 0; i < state.pages.length; i++) {
+    const page = await state.pdfDoc.getPage(state.pages[i].srcIndex + 1);
+    const content = await page.getTextContent();
+    const text = content.items.map(it => it.str).join('');
+    const hay = searchState.caseSensitive ? text : text.toLowerCase();
+    let from = 0;
+    while (true) {
+      const at = hay.indexOf(needle, from);
+      if (at === -1) break;
+      searchState.matches.push({ pageIdx: i, at });
+      from = at + needle.length;
+    }
+    highlightPage(i);
+  }
+
+  if (searchState.matches.length) gotoMatch(0);
+  updateSearchUI();
+}
+
+function gotoMatch(n) {
+  if (!searchState.matches.length) return;
+  const count = searchState.matches.length;
+  searchState.current = ((n % count) + count) % count;
+  const m = searchState.matches[searchState.current];
+
+  document.querySelectorAll('mark.search-hit.current').forEach(e => e.classList.remove('current'));
+  goToPage(m.pageIdx);
+
+  const view = pageViews[m.pageIdx];
+  if (view) {
+    // Nth hit on this page, in document order.
+    const onPage = searchState.matches.filter(x => x.pageIdx === m.pageIdx).indexOf(m);
+    const hits = view.textLayerDiv.querySelectorAll('mark.search-hit');
+    const target = hits[onPage] || hits[0];
+    if (target) {
+      target.classList.add('current');
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+  updateSearchUI();
+}
+
+function updateSearchUI() {
+  const count = searchState.matches.length;
+  $('search-count').textContent = count
+    ? `${searchState.current + 1} / ${count}`
+    : (searchState.query ? 'No matches' : '');
+  $('search-prev').disabled = count === 0;
+  $('search-next').disabled = count === 0;
+}
+
+function openSearch() {
+  $('search-bar').classList.remove('hidden');
+  const input = $('search-input');
+  input.focus();
+  input.select();
+}
+
+function closeSearch() {
+  $('search-bar').classList.add('hidden');
+  searchState.query = '';
+  searchState.matches = [];
+  searchState.current = -1;
+  for (let i = 0; i < pageViews.length; i++) clearHighlights(i);
+  updateSearchUI();
+}
+
+// ---------------- Outline / bookmarks ----------------
+
+async function loadOutline() {
+  state.outline = [];
+  if (!state.pdfDoc) return;
+  try {
+    const raw = await state.pdfDoc.getOutline();
+    if (!raw) return;
+    const flatten = (nodes, depth) => {
+      for (const n of nodes) {
+        state.outline.push({ title: n.title, dest: n.dest, depth });
+        if (n.items && n.items.length) flatten(n.items, depth + 1);
+      }
+    };
+    flatten(raw, 0);
+  } catch (e) {
+    console.warn('Outline read failed:', e.message);
+  }
+}
+
+async function gotoOutlineDest(dest) {
+  try {
+    const explicit = typeof dest === 'string' ? await state.pdfDoc.getDestination(dest) : dest;
+    if (!explicit) return;
+    const ref = explicit[0];
+    const srcIndex = await state.pdfDoc.getPageIndex(ref);
+    const idx = state.pages.findIndex(p => p.srcIndex === srcIndex);
+    if (idx >= 0) goToPage(idx);
+  } catch (e) {
+    setStatus(`Could not follow bookmark: ${e.message}`);
+  }
 }
 
 // ---------------- Side panel ----------------
@@ -390,7 +636,8 @@ function switchPanel(name) {
   state.panel = name;
   document.querySelectorAll('.nav-item[data-panel]').forEach(b =>
     b.classList.toggle('active', b.dataset.panel === name));
-  $('panel-title').textContent = { pages: 'Pages', recent: 'Recent', starred: 'Starred' }[name] || name;
+  $('panel-title').textContent =
+    { pages: 'Pages', recent: 'Recent', starred: 'Starred', outline: 'Outline' }[name] || name;
   $('side-panel').classList.remove('hidden');
   renderPanel();
 }
@@ -398,6 +645,26 @@ function switchPanel(name) {
 function renderPanel() {
   const content = $('panel-content');
   content.innerHTML = '';
+
+  if (state.panel === 'outline') {
+    if (!state.pages.length) {
+      content.innerHTML = '<div class="panel-empty">No document open.</div>';
+    } else if (!state.outline.length) {
+      content.innerHTML = '<div class="panel-empty">This document has no bookmarks.</div>';
+    } else {
+      for (const item of state.outline) {
+        const b = document.createElement('button');
+        b.className = 'outline-item';
+        b.textContent = item.title;
+        b.title = item.title;
+        b.style.paddingLeft = `${8 + item.depth * 12}px`;
+        if (item.depth === 0) b.style.fontWeight = '600';
+        b.addEventListener('click', () => gotoOutlineDest(item.dest));
+        content.appendChild(b);
+      }
+    }
+    return;
+  }
 
   if (state.panel === 'pages') {
     if (!state.pages.length) {
@@ -526,7 +793,7 @@ function annoBBoxView(view, a) {
     corners = [map(a.x, a.y), map(a.x + w, a.y + a.size)];
   } else if (a.type === 'rect' || a.type === 'ellipse') {
     corners = [map(a.x1, a.y1), map(a.x2, a.y2)];
-  } else if (a.type === 'image') {
+  } else if (a.type === 'image' || a.type === 'textedit') {
     corners = [map(a.x, a.y), map(a.x + a.w, a.y + a.h)];
   } else {
     corners = a.points.map(p => map(p.x, p.y));
@@ -567,6 +834,28 @@ function drawAnnotations(pageIdx, temp = null) {
         ctx.ellipse(b.x + b.w / 2, b.y + b.h / 2, b.w / 2, b.h / 2, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
+    } else if (a.type === 'textedit') {
+      const b = annoBBoxView(view, a);
+      ctx.globalAlpha = 1;
+      // Cover the original line, then draw the replacement on the same baseline.
+      ctx.fillStyle = a.bg || '#ffffff';
+      ctx.fillRect(b.x - 1, b.y - 1, b.w + 2, b.h + 2);
+      const css = cssFontFor(a.family, a.bold);
+      ctx.fillStyle = a.color || '#000000';
+      ctx.font = `${css.weight} ${a.size * state.zoom}px ${css.stack}`;
+      const base = toView({ x: a.x, y: a.y });
+      ctx.fillText(a.text, base.x, base.y);
+    } else if (a.type === 'redact') {
+      const b = annoBBoxView(view, a);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      // Dashed outline marks it as pending until the redaction is applied.
+      ctx.strokeStyle = '#e03131';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+      ctx.setLineDash([]);
     } else if (a.type === 'image') {
       const b = annoBBoxView(view, a);
       let img = imageCache.get(a);
@@ -623,6 +912,24 @@ function drawAnnotations(pageIdx, temp = null) {
     ctx.restore();
   }
 
+  // Header / footer / Bates preview, positioned in PDF space then mapped over.
+  if (state.header || state.footer || state.bates) {
+    const [pw, ph] = [view.viewport.width / state.zoom, view.viewport.height / state.zoom];
+    const measure = (text, size) => {
+      ctx.font = `${size}px Helvetica, Arial, sans-serif`;
+      return ctx.measureText(text).width;
+    };
+    ctx.save();
+    ctx.fillStyle = '#333';
+    ctx.globalAlpha = 1;
+    for (const st of stampsForPage(pageIdx, pw, ph, measure)) {
+      const p = toView({ x: st.x, y: st.y });
+      ctx.font = `${st.size * state.zoom}px Helvetica, Arial, sans-serif`;
+      ctx.fillText(st.text, p.x, p.y);
+    }
+    ctx.restore();
+  }
+
   if (temp) drawOne(temp);
 }
 
@@ -634,10 +941,13 @@ function redrawAllAnnotations() {
 
 function attachPageEvents(pageIdx) {
   const view = pageViews[pageIdx];
-  const canvas = view.annoCanvas;
+  // Listen on the container: in Select mode the annotation canvas is
+  // pointer-events:none so the text layer can handle selection, but events
+  // still bubble up to here.
+  const canvas = view.container;
 
   const toPdfPoint = (evt) => {
-    const rect = canvas.getBoundingClientRect();
+    const rect = view.annoCanvas.getBoundingClientRect();
     const [px, py] = view.viewport.convertToPdfPoint(evt.clientX - rect.left, evt.clientY - rect.top);
     return { x: px, y: py };
   };
@@ -649,6 +959,17 @@ function attachPageEvents(pageIdx) {
   canvas.addEventListener('mousedown', (evt) => {
     setCurrentPage(pageIdx);
     const pdfPt = toPdfPoint(evt);
+
+    // Select mode: claim the event only when an annotation is actually under
+    // the cursor, otherwise let it through so the text layer can select.
+    if (state.tool === 'select') {
+      const overAnnotation = hitTest(pageIdx, pdfPt);
+      if (overAnnotation === null || overAnnotation === undefined) {
+        if (state.selected) { state.selected = null; redrawAllAnnotations(); }
+        return;
+      }
+      evt.preventDefault();
+    }
 
     if (state.tool === 'draw' || state.tool === 'highlight') {
       drawing = {
@@ -700,7 +1021,7 @@ function attachPageEvents(pageIdx) {
       const dy = p.y - dragging.startPdf.y;
       const anno = state.pages[pageIdx].annotations[state.selected.annoIdx];
       const o = dragging.orig;
-      if (anno.type === 'text' || anno.type === 'image') {
+      if (anno.type === 'text' || anno.type === 'image' || anno.type === 'textedit') {
         anno.x = o.x + dx; anno.y = o.y + dy;
       } else if (anno.type === 'rect' || anno.type === 'ellipse') {
         anno.x1 = o.x1 + dx; anno.y1 = o.y1 + dy;
@@ -735,6 +1056,7 @@ function attachPageEvents(pageIdx) {
   });
 
   canvas.addEventListener('click', (evt) => {
+    if (state.tool === 'edittext') { beginTextEdit(pageIdx, toPdfPoint(evt)); return; }
     if (state.tool !== 'text') return;
     const rect = canvas.getBoundingClientRect();
     showTextInput(pageIdx, evt.clientX - rect.left, evt.clientY - rect.top);
@@ -754,7 +1076,7 @@ function hitTest(pageIdx, pdfPt) {
       const minX = Math.min(a.x1, a.x2) - tolerance, maxX = Math.max(a.x1, a.x2) + tolerance;
       const minY = Math.min(a.y1, a.y2) - tolerance, maxY = Math.max(a.y1, a.y2) + tolerance;
       if (pdfPt.x >= minX && pdfPt.x <= maxX && pdfPt.y >= minY && pdfPt.y <= maxY) return i;
-    } else if (a.type === 'image') {
+    } else if (a.type === 'image' || a.type === 'textedit') {
       if (pdfPt.x >= a.x && pdfPt.x <= a.x + a.w && pdfPt.y >= a.y && pdfPt.y <= a.y + a.h) return i;
     } else {
       const tol = tolerance + a.width / 2;
@@ -998,7 +1320,7 @@ function applyFormValues(doc) {
   }
 }
 
-async function drawAnnotationsOnPage(doc, page, entry, font) {
+async function drawAnnotationsOnPage(doc, page, entry, font, pageIdx = 0) {
   for (const a of entry.annotations) {
     const c = a.color ? hexToRgb(a.color) : { r: 0, g: 0, b: 0 };
     const color = rgb(c.r / 255, c.g / 255, c.b / 255);
@@ -1018,6 +1340,30 @@ async function drawAnnotationsOnPage(doc, page, entry, font) {
         x: (a.x1 + a.x2) / 2, y: (a.y1 + a.y2) / 2,
         xScale: Math.abs(a.x2 - a.x1) / 2, yScale: Math.abs(a.y2 - a.y1) / 2,
         borderColor: color, borderWidth: a.width
+      });
+    } else if (a.type === 'textedit') {
+      // Cover the original run, then redraw it in a font embedded here, so every
+      // character is available regardless of what the page's own font subset held.
+      const bgc = hexToRgb(a.bg || '#ffffff');
+      page.drawRectangle({
+        x: a.x - 1, y: a.y - 1, width: a.w + 2, height: a.h + 2,
+        color: rgb(bgc.r / 255, bgc.g / 255, bgc.b / 255)
+      });
+      try {
+        const f = await doc.embedFont(standardFontFor(a.family, a.bold));
+        page.drawText(sanitize(a.text), {
+          x: a.x, y: a.y, size: a.size, font: f,
+          color: rgb(c.r / 255, c.g / 255, c.b / 255)
+        });
+      } catch (e) { console.warn('Text edit draw failed:', e.message); }
+    } else if (a.type === 'redact') {
+      // Cosmetic only on this path: the text underneath is still in the file.
+      // Apply Redactions is what actually removes it.
+      const cover = a.coverColor ? hexToRgb(a.coverColor) : { r: 0, g: 0, b: 0 };
+      page.drawRectangle({
+        x: Math.min(a.x1, a.x2), y: Math.min(a.y1, a.y2),
+        width: Math.abs(a.x2 - a.x1), height: Math.abs(a.y2 - a.y1),
+        color: rgb(cover.r / 255, cover.g / 255, cover.b / 255)
       });
     } else if (a.type === 'image') {
       try {
@@ -1046,6 +1392,16 @@ async function drawAnnotationsOnPage(doc, page, entry, font) {
       opacity: 0.14, rotate: degrees(45)
     });
   }
+
+  if (state.header || state.footer || state.bates) {
+    const { width: pw, height: ph } = page.getSize();
+    const measure = (text, size) => font.widthOfTextAtSize(sanitize(text), size);
+    for (const st of stampsForPage(pageIdx, pw, ph, measure)) {
+      page.drawText(sanitize(st.text), {
+        x: st.x, y: st.y, size: st.size, font, color: rgb(0.2, 0.2, 0.2)
+      });
+    }
+  }
 }
 
 /**
@@ -1070,7 +1426,7 @@ async function buildInPlace() {
     if (entry.extraRotation) {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
-    await drawAnnotationsOnPage(doc, page, entry, font);
+    await drawAnnotationsOnPage(doc, page, entry, font, i);
   }
 
   if (state.flattenForms && state.formFields.length) {
@@ -1117,7 +1473,7 @@ async function buildRasterized() {
     const unscaled = page.getViewport({ scale: 1, rotation: (page.rotate + entry.extraRotation) % 360 });
     const outPage = outDoc.addPage([unscaled.width, unscaled.height]);
     outPage.drawImage(img, { x: 0, y: 0, width: unscaled.width, height: unscaled.height });
-    await drawAnnotationsOnPage(outDoc, outPage, entry, font);
+    await drawAnnotationsOnPage(outDoc, outPage, entry, font, i);
   }
   } finally {
     await doc.destroy();
@@ -1151,7 +1507,7 @@ async function buildRebuilt() {
     if (entry.extraRotation) {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
-    await drawAnnotationsOnPage(outDoc, page, entry, font);
+    await drawAnnotationsOnPage(outDoc, page, entry, font, i);
   }
   stampMetadata(outDoc);
   return outDoc.save();
@@ -1165,6 +1521,26 @@ async function buildPdfBytes() {
 
 async function save(as = false) {
   if (!state.originalBytes) return;
+
+  // A normal save covers content; it does not remove it. Say so before writing
+  // a file whose old text is still sitting underneath the new.
+  if (hasRedactions() || hasTextEdits()) {
+    const what = hasRedactions() && hasTextEdits() ? 'redaction marks and text replacements'
+      : hasRedactions() ? 'redaction marks' : 'text replacements';
+    const where = hasRedactions() && !hasTextEdits()
+      ? '“Apply Redactions” in the Protect tab'
+      : hasTextEdits() && !hasRedactions()
+        ? '“Apply Permanently” in the Edit tab'
+        : 'the Apply actions in the Edit and Protect tabs';
+    const go = await confirmModal({
+      title: `This save does not remove the covered text`,
+      body: `The ${what} are drawn over the page, but the original characters stay in the file and can still be extracted. ` +
+            `Use ${where} to remove them permanently.`,
+      okLabel: 'Save anyway'
+    });
+    if (!go) return;
+  }
+
   setStatus('Saving…');
   try {
     const { bytes, mode } = await buildPdfBytes();
@@ -1192,32 +1568,1162 @@ async function save(as = false) {
 
 // ---------------- Merge ----------------
 
-async function mergePdfs() {
-  const files = await window.api.openMultiplePdfs();
-  if (!files || files.length < 2) {
-    if (files) setStatus('Select at least 2 PDFs to merge');
-    return;
+// Documents queued in the merge dialog, in output order.
+let mergeQueue = [];
+
+async function describePdf(bytes) {
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  let fields = 0;
+  try { fields = doc.getForm().getFields().length; } catch { /* no AcroForm */ }
+  return { pages: doc.getPageCount(), fields, encrypted: !!doc.isEncrypted };
+}
+
+async function openMergeDialog() {
+  mergeQueue = [];
+
+  // The document already open is the one people expect to merge into.
+  if (state.originalBytes) {
+    try {
+      const info = await describePdf(state.originalBytes);
+      mergeQueue.push({
+        name: basename(state.filePath) || 'Current document',
+        data: state.originalBytes.slice(0),
+        current: true,
+        ...info
+      });
+    } catch (e) { console.warn('Could not queue current document:', e.message); }
   }
-  setStatus(`Merging ${files.length} PDFs…`);
+
+  renderMergeList();
+  $('merge-modal').classList.remove('hidden');
+}
+
+async function addFilesToMerge() {
+  const files = await window.api.openMultiplePdfs();
+  if (!files) return;
+  for (const f of files) {
+    try {
+      const info = await describePdf(f.data);
+      mergeQueue.push({ name: basename(f.filePath), data: f.data, current: false, ...info });
+    } catch (e) {
+      setStatus(`Could not read ${basename(f.filePath)}: ${e.message}`);
+    }
+  }
+  renderMergeList();
+}
+
+function renderMergeList() {
+  const list = $('merge-list');
+  list.innerHTML = '';
+
+  if (!mergeQueue.length) {
+    list.innerHTML = '<div class="merge-empty">No documents queued. Choose &ldquo;Add files&hellip;&rdquo;.</div>';
+  } else {
+    mergeQueue.forEach((item, i) => {
+      const row = document.createElement('div');
+      row.className = 'merge-row';
+
+      const icon = document.createElement('span');
+      icon.className = 'mi';
+      icon.textContent = '\u{1F4C4}';
+
+      const name = document.createElement('span');
+      name.className = 'mname';
+      name.textContent = item.name;
+      name.title = item.name;
+
+      row.append(icon, name);
+
+      if (item.current) {
+        const tag = document.createElement('span');
+        tag.className = 'mcur';
+        tag.textContent = 'OPEN';
+        row.appendChild(tag);
+      }
+
+      const pages = document.createElement('span');
+      pages.className = 'mpages';
+      pages.textContent = `${item.pages} page${item.pages === 1 ? '' : 's'}` +
+        (item.fields ? ` · ${item.fields} field${item.fields === 1 ? '' : 's'}` : '');
+      row.appendChild(pages);
+
+      const mk = (label, title, disabled, fn) => {
+        const b = document.createElement('button');
+        b.className = 'mbtn';
+        b.textContent = label;
+        b.title = title;
+        b.disabled = disabled;
+        b.addEventListener('click', fn);
+        return b;
+      };
+      row.appendChild(mk('↑', 'Move up', i === 0, () => {
+        [mergeQueue[i - 1], mergeQueue[i]] = [mergeQueue[i], mergeQueue[i - 1]];
+        renderMergeList();
+      }));
+      row.appendChild(mk('↓', 'Move down', i === mergeQueue.length - 1, () => {
+        [mergeQueue[i + 1], mergeQueue[i]] = [mergeQueue[i], mergeQueue[i + 1]];
+        renderMergeList();
+      }));
+      row.appendChild(mk('✕', 'Remove', false, () => {
+        mergeQueue.splice(i, 1);
+        renderMergeList();
+      }));
+
+      list.appendChild(row);
+    });
+  }
+
+  // State what the merge will cost up front, rather than losing it silently.
+  const warn = $('merge-warn');
+  const withFields = mergeQueue.filter(i => i.fields > 0);
+  const encrypted = mergeQueue.filter(i => i.encrypted);
+  const notes = [];
+  if (withFields.length) {
+    notes.push('⚠️ ' + withFields.map(i => i.name).join(', ') +
+      ` contain${withFields.length === 1 ? 's' : ''} fillable form fields. Merging flattens them — ` +
+      'the values are kept, but the fields stop being editable.');
+  }
+  if (encrypted.length) {
+    notes.push('⚠️ ' + encrypted.map(i => i.name).join(', ') +
+      ' is encrypted and cannot be merged.');
+  }
+  warn.innerHTML = notes.join('<br>');
+  warn.classList.toggle('hidden', notes.length === 0);
+
+  const usable = mergeQueue.filter(i => !i.encrypted);
+  $('merge-go').disabled = usable.length < 2;
+  const total = usable.reduce((n, i) => n + i.pages, 0);
+  $('merge-go').textContent = usable.length >= 2 ? `Merge ${total} pages` : 'Merge';
+}
+
+function closeMergeDialog() {
+  $('merge-modal').classList.add('hidden');
+  mergeQueue = [];
+}
+
+async function runMerge() {
+  const sources = mergeQueue.filter(i => !i.encrypted);
+  if (sources.length < 2) return;
+  $('merge-modal').classList.add('hidden');
+  setStatus(`Merging ${sources.length} documents…`);
+
   try {
     const outDoc = await PDFDocument.create();
-    for (const f of files) {
-      const doc = await PDFDocument.load(f.data, { ignoreEncryption: true });
+    for (const src of sources) {
+      const doc = await PDFDocument.load(src.data, { ignoreEncryption: true });
+      // copyPages cannot carry an AcroForm, so bake filled values into the page
+      // content first rather than dropping them on the floor.
+      if (src.fields) {
+        try {
+          const form = doc.getForm();
+          form.updateFieldAppearances();
+          form.flatten();
+        } catch (e) { console.warn(`Flatten failed for ${src.name}:`, e.message); }
+      }
       const pages = await outDoc.copyPages(doc, doc.getPageIndices());
-      pages.forEach(p => outDoc.addPage(p));
+      pages.forEach(pg => outDoc.addPage(pg));
     }
     stampMetadata(outDoc);
     const bytes = await outDoc.save();
-    const savedPath = await window.api.savePdfAs('merged.pdf', bytes);
-    if (savedPath) {
-      setStatus(`Merged ${files.length} PDFs`);
-      const data = await window.api.readFile(savedPath);
-      await loadPdf(savedPath, data);
-    } else setStatus('');
+
+    // Load the result for review; the user saves when they are happy with it.
+    mergeQueue = [];
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await loadPdf(null, buf);
+    state.filePath = null;
+    document.title = 'QuickPDF Editor — merged (unsaved)';
+    markDirty();
+    updateQuickView();
+    setStatus(`Merged ${sources.length} documents into ${state.pages.length} pages — review, then Export to save`);
   } catch (err) {
     console.error(err);
     setStatus(`Merge failed: ${err.message}`);
   }
+}
+
+// ---------------- Document operations ----------------
+
+// "1-3, 5, 8-" -> zero-based page indices, clamped to the document.
+function parsePageRange(input, total) {
+  const out = [];
+  const seen = new Set();
+  for (const chunk of String(input).split(',')) {
+    const part = chunk.trim();
+    if (!part) continue;
+    const m = part.match(/^(\d+)?\s*(-)?\s*(\d+)?$/);
+    if (!m) throw new Error(`Cannot read "${part}"`);
+    const [, a, dash, b] = m;
+    let from, to;
+    if (dash) {
+      from = a ? parseInt(a, 10) : 1;
+      to = b ? parseInt(b, 10) : total;
+    } else {
+      if (!a) throw new Error(`Cannot read "${part}"`);
+      from = to = parseInt(a, 10);
+    }
+    if (from > to) [from, to] = [to, from];
+    for (let n = from; n <= to; n++) {
+      if (n >= 1 && n <= total && !seen.has(n)) { seen.add(n); out.push(n - 1); }
+    }
+  }
+  if (!out.length) throw new Error('That range selects no pages');
+  return out;
+}
+
+// Small reusable prompt for page ranges and similar one-field asks.
+function askRange({ title, note, value = '', placeholder = 'e.g. 1-3, 5, 8-', okLabel = 'OK' }) {
+  return new Promise((resolve) => {
+    const modal = $('range-modal');
+    $('range-title').textContent = title;
+    $('range-note').textContent = note;
+    $('range-ok').textContent = okLabel;
+    const input = $('range-input');
+    input.value = value;
+    input.placeholder = placeholder;
+    $('range-error').classList.add('hidden');
+    modal.classList.remove('hidden');
+    setTimeout(() => { input.focus(); input.select(); }, 0);
+
+    const done = (v) => {
+      modal.classList.add('hidden');
+      $('range-ok').removeEventListener('click', ok);
+      $('range-cancel').removeEventListener('click', cancel);
+      input.removeEventListener('keydown', key);
+      resolve(v);
+    };
+    const ok = () => done(input.value.trim());
+    const cancel = () => done(null);
+    const key = (e) => {
+      if (e.key === 'Enter') ok();
+      if (e.key === 'Escape') cancel();
+      e.stopPropagation();
+    };
+    $('range-ok').addEventListener('click', ok);
+    $('range-cancel').addEventListener('click', cancel);
+    input.addEventListener('keydown', key);
+  });
+}
+
+// Builds a document from the current page order, optionally a subset.
+async function buildSubsetPdf(indices) {
+  const src = await PDFDocument.load(state.originalBytes, {
+    ignoreEncryption: true,
+    ...(state.password ? { password: state.password } : {})
+  });
+  if (state.formFields.length) {
+    try { const f = src.getForm(); f.updateFieldAppearances(); f.flatten(); } catch { /* no form */ }
+  }
+  const out = await PDFDocument.create();
+  const srcIndices = indices.map(i => state.pages[i].srcIndex);
+  const copied = await out.copyPages(src, srcIndices);
+  copied.forEach((pg, n) => {
+    out.addPage(pg);
+    const rot = state.pages[indices[n]].extraRotation;
+    if (rot) pg.setRotation(degrees(((pg.getRotation().angle || 0) + rot) % 360));
+  });
+  stampMetadata(out);
+  return out.save();
+}
+
+async function extractPages() {
+  if (!state.pages.length) return;
+  const answer = await askRange({
+    title: 'Extract pages',
+    note: `Which pages should go into the new document? 1–${state.pages.length}.`,
+    value: `${state.currentPage + 1}`,
+    okLabel: 'Extract'
+  });
+  if (answer === null) return;
+  try {
+    const indices = parsePageRange(answer, state.pages.length);
+    setStatus(`Extracting ${indices.length} page${indices.length === 1 ? '' : 's'}…`);
+    const bytes = await buildSubsetPdf(indices);
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfAs(`${base}-pages.pdf`, bytes);
+    setStatus(saved ? `Extracted ${indices.length} pages to ${basename(saved)}` : '');
+  } catch (err) {
+    setStatus(`Extract failed: ${err.message}`);
+  }
+}
+
+async function splitIntoFiles() {
+  if (state.pages.length < 2) { setStatus('Need at least 2 pages to split'); return; }
+  const answer = await askRange({
+    title: 'Split into separate files',
+    note: 'Enter a page count per file (e.g. 1 for one file per page), or a split point like "after 3".',
+    value: '1',
+    placeholder: '1',
+    okLabel: 'Split'
+  });
+  if (answer === null) return;
+
+  const per = parseInt(answer, 10);
+  if (isNaN(per) || per < 1) { setStatus('Enter a whole number of pages per file'); return; }
+
+  const dir = await window.api.chooseFolder();
+  if (!dir) return;
+
+  try {
+    setStatus('Splitting…');
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const files = [];
+    for (let start = 0; start < state.pages.length; start += per) {
+      const indices = [];
+      for (let i = start; i < Math.min(start + per, state.pages.length); i++) indices.push(i);
+      const bytes = await buildSubsetPdf(indices);
+      const label = indices.length === 1
+        ? `${indices[0] + 1}`
+        : `${indices[0] + 1}-${indices[indices.length - 1] + 1}`;
+      files.push({ name: `${base}-p${label}.pdf`, bytes });
+    }
+    const written = await window.api.writeMany(dir, files);
+    setStatus(`Split into ${written.length} files in ${dir}`);
+  } catch (err) {
+    setStatus(`Split failed: ${err.message}`);
+  }
+}
+
+async function insertPagesFromFile() {
+  if (!state.pages.length) return;
+  const picked = await window.api.openMultiplePdfs();
+  if (!picked || !picked.length) return;
+  const src = picked[0];
+
+  try {
+    const info = await describePdf(src.data);
+    const answer = await askRange({
+      title: `Insert from ${basename(src.filePath)}`,
+      note: `Which of its ${info.pages} pages? They are inserted after page ${state.currentPage + 1}.`,
+      value: `1-${info.pages}`,
+      okLabel: 'Insert'
+    });
+    if (answer === null) return;
+    const wanted = parsePageRange(answer, info.pages);
+
+    setStatus('Inserting pages…');
+
+    // Merge the incoming pages into the working document, then reload it so
+    // every downstream feature keeps treating state.originalBytes as truth.
+    const current = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    const incoming = await PDFDocument.load(src.data, { ignoreEncryption: true });
+    if (info.fields) {
+      try { const f = incoming.getForm(); f.updateFieldAppearances(); f.flatten(); } catch { /* none */ }
+    }
+    const copied = await current.copyPages(incoming, wanted);
+    const at = state.pages[state.currentPage].srcIndex + 1;
+    copied.forEach((pg, n) => current.insertPage(at + n, pg));
+
+    const bytes = await current.save();
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const keepPath = state.filePath;
+    await loadPdf(keepPath, buf);
+    markDirty();
+    setCurrentPage(Math.min(at, state.pages.length - 1));
+    setStatus(`Inserted ${wanted.length} page${wanted.length === 1 ? '' : 's'} — unsaved`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Insert failed: ${err.message}`);
+  }
+}
+
+async function insertBlankPage() {
+  if (!state.pages.length) return;
+  try {
+    const doc = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    const at = state.pages[state.currentPage].srcIndex + 1;
+    const ref = doc.getPage(state.pages[state.currentPage].srcIndex);
+    const { width, height } = ref.getSize();
+    doc.insertPage(at, [width, height]);
+    const bytes = await doc.save();
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await loadPdf(state.filePath, buf);
+    markDirty();
+    setCurrentPage(Math.min(at, state.pages.length - 1));
+    setStatus('Blank page inserted — unsaved');
+  } catch (err) {
+    setStatus(`Could not insert page: ${err.message}`);
+  }
+}
+
+async function exportPagesAsImages() {
+  if (!state.pages.length) return;
+  const answer = await askRange({
+    title: 'Export pages as images',
+    note: `Which pages? 1–${state.pages.length}. Saved as PNG at roughly 150 dpi.`,
+    value: `1-${state.pages.length}`,
+    okLabel: 'Export'
+  });
+  if (answer === null) return;
+
+  const dir = await window.api.chooseFolder();
+  if (!dir) return;
+
+  try {
+    const indices = parsePageRange(answer, state.pages.length);
+    setStatus(`Rendering ${indices.length} image${indices.length === 1 ? '' : 's'}…`);
+
+    // Render from a private document instance so the on-screen pages are untouched.
+    const task = pdfjsLib.getDocument({
+      data: state.originalBytes.slice(0),
+      ...(state.password ? { password: state.password } : {})
+    });
+    const doc = await task.promise;
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const files = [];
+    try {
+      for (const i of indices) {
+        const entry = state.pages[i];
+        const page = await doc.getPage(entry.srcIndex + 1);
+        const viewport = page.getViewport({
+          scale: 150 / 72,
+          rotation: (page.rotate + entry.extraRotation) % 360
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+        // toBlob keeps this binary; base64 plus a number array would be
+        // megabytes of JS values crossing the IPC bridge per page.
+        const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        files.push({ name: `${base}-p${i + 1}.png`, bytes });
+      }
+    } finally {
+      await doc.destroy();
+    }
+    const written = await window.api.writeMany(dir, files);
+    setStatus(`Exported ${written.length} images to ${dir}`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Image export failed: ${err.message}`);
+  }
+}
+
+// ---------------- Text export (Word / RTF / plain text) ----------------
+
+// PDFs store positioned glyph runs, not paragraphs. Reassemble lines by
+// vertical position, then group lines into paragraphs by the gap between them.
+// Layout beyond that — columns, tables, figures — is not recoverable this way.
+async function extractTextBlocks() {
+  const blocks = [];
+  const task = pdfjsLib.getDocument({
+    data: state.originalBytes.slice(0),
+    ...(state.password ? { password: state.password } : {})
+  });
+  const doc = await task.promise;
+
+  try {
+    const sizes = [];
+
+    for (let i = 0; i < state.pages.length; i++) {
+      const page = await doc.getPage(state.pages[i].srcIndex + 1);
+      const content = await page.getTextContent();
+
+      // Collect positioned runs.
+      const runs = content.items
+        .filter(it => it.str && it.str.trim())
+        .map(it => ({
+          text: it.str,
+          x: it.transform[4],
+          y: it.transform[5],
+          h: Math.abs(it.transform[3]) || it.height || 11,
+          w: it.width || 0,
+          bold: /bold|black|heavy|semibold/i.test(it.fontName || '')
+        }));
+
+      if (!runs.length) {
+        if (i < state.pages.length - 1) blocks.push({ type: 'pagebreak' });
+        continue;
+      }
+
+      // Group into lines: same baseline within half a line height.
+      runs.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+      const lines = [];
+      for (const r of runs) {
+        const line = lines[lines.length - 1];
+        if (line && Math.abs(line.y - r.y) <= Math.max(2, r.h * 0.5)) {
+          line.runs.push(r);
+          line.y = (line.y + r.y) / 2;
+        } else {
+          lines.push({ y: r.y, runs: [r] });
+        }
+      }
+
+      const assembled = lines.map((line) => {
+        line.runs.sort((a, b) => a.x - b.x);
+        let text = '';
+        let prev = null;
+        for (const r of line.runs) {
+          if (prev) {
+            const gap = r.x - (prev.x + prev.w);
+            // A gap wider than a space means separate words, not a kerning run.
+            if (gap > Math.max(1, prev.h * 0.22) && !/\s$/.test(text) && !/^\s/.test(r.text)) {
+              text += ' ';
+            }
+          }
+          text += r.text;
+          prev = r;
+        }
+        const h = Math.max(...line.runs.map(r => r.h));
+        sizes.push(h);
+        return {
+          text: text.replace(/\s+/g, ' ').trim(),
+          y: line.y,
+          size: h,
+          bold: line.runs.every(r => r.bold)
+        };
+      }).filter(l => l.text);
+
+      // Merge lines into paragraphs; a large vertical gap or a size change starts a new one.
+      let para = null;
+      for (let n = 0; n < assembled.length; n++) {
+        const line = assembled[n];
+        const prev = assembled[n - 1];
+        const gap = prev ? prev.y - line.y : 0;
+        const newPara = !para ||
+          gap > line.size * 1.8 ||
+          Math.abs(line.size - para.size) > 1.5 ||
+          line.bold !== para.bold ||
+          /[.:;?!]$/.test(para.text) && gap > line.size * 1.25;
+
+        if (newPara) {
+          para = { text: line.text, size: line.size, bold: line.bold, page: i };
+          blocks.push(para);
+        } else {
+          // Rejoin a word split across a line break.
+          if (/[a-z]-$/.test(para.text)) para.text = para.text.slice(0, -1) + line.text;
+          else para.text += ' ' + line.text;
+        }
+      }
+
+      if (i < state.pages.length - 1) blocks.push({ type: 'pagebreak' });
+    }
+
+    // Anything clearly larger than the body text reads as a heading.
+    const body = sizes.length
+      ? sizes.slice().sort((a, b) => a - b)[Math.floor(sizes.length / 2)]
+      : 11;
+    for (const b of blocks) {
+      if (b.type === 'pagebreak') continue;
+      b.heading = b.size > body * 1.35 && b.text.length < 120;
+      b.size = Math.max(8, Math.min(28, Math.round(b.size)));
+    }
+
+    return { blocks, bodySize: body };
+  } finally {
+    await doc.destroy();
+  }
+}
+
+async function exportAsText(format) {
+  if (!state.pages.length) return;
+  setStatus('Extracting text…');
+  try {
+    const { blocks } = await extractTextBlocks();
+    const words = blocks.reduce(
+      (n, b) => n + (b.type === 'pagebreak' ? 0 : b.text.split(/\s+/).length), 0);
+
+    if (!words) {
+      setStatus('No extractable text — this PDF is probably scanned images (OCR is not supported)');
+      return;
+    }
+
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.exportDoc(format, blocks, `${base}.${format}`, base);
+    setStatus(saved
+      ? `Exported ${words} words to ${basename(saved)} — text and headings only, original layout not preserved`
+      : '');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Export failed: ${err.message}`);
+  }
+}
+
+// ---------------- Editing existing text ----------------
+//
+// A PDF stores positioned glyph runs drawn with fonts that are usually embedded
+// as subsets: they carry only the glyphs the document already uses. Substituting
+// characters inside such a run is unreliable — the glyph you need is often simply
+// absent, and Identity-H fonts store glyph ids rather than characters, so there is
+// no dependable way back to text. The workable technique, and the one PDF vendors
+// recommend, is to replace the whole run: cover the original and redraw it in a
+// font we embed ourselves, so every character is guaranteed to be available.
+//
+// The consequence, surfaced in the UI rather than hidden: covering is not removal.
+// The original characters stay in the file until the edit is applied as a
+// redaction, which rasterises the page.
+
+// Collect pdf.js text runs into lines with a box in PDF user space.
+function groupTextLines(textContent) {
+  const runs = textContent.items
+    .filter(it => it.str && it.str.trim())
+    .map(it => ({
+      text: it.str,
+      x: it.transform[4],
+      y: it.transform[5],
+      w: it.width || 0,
+      h: Math.abs(it.transform[3]) || it.height || 11,
+      family: (textContent.styles?.[it.fontName]?.fontFamily) || 'sans-serif',
+      bold: /bold|black|heavy|semibold/i.test(it.fontName || '')
+    }));
+
+  runs.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+  const lines = [];
+  for (const r of runs) {
+    const line = lines[lines.length - 1];
+    if (line && Math.abs(line.y - r.y) <= Math.max(2, r.h * 0.5)) {
+      line.runs.push(r);
+      line.y = (line.y + r.y) / 2;
+    } else {
+      lines.push({ y: r.y, runs: [r] });
+    }
+  }
+
+  // Runs sharing a baseline are not always one phrase: side-by-side columns do
+  // too. A gap far wider than a space means separate blocks, and editing one
+  // must not rewrite the other, so split there.
+  const segments = [];
+  for (const line of lines) {
+    line.runs.sort((a, b) => a.x - b.x);
+    let current = [line.runs[0]];
+    for (let i = 1; i < line.runs.length; i++) {
+      const prev = line.runs[i - 1];
+      const r = line.runs[i];
+      const gap = r.x - (prev.x + prev.w);
+      if (gap > Math.max(prev.h * 2.5, 24)) {
+        segments.push({ y: line.y, runs: current });
+        current = [r];
+      } else {
+        current.push(r);
+      }
+    }
+    segments.push({ y: line.y, runs: current });
+  }
+
+  return segments.map((seg) => {
+    const first = seg.runs[0];
+    const last = seg.runs[seg.runs.length - 1];
+    let text = '';
+    let prev = null;
+    for (const r of seg.runs) {
+      if (prev) {
+        const gap = r.x - (prev.x + prev.w);
+        if (gap > Math.max(1, prev.h * 0.22) && !/\s$/.test(text) && !/^\s/.test(r.text)) text += ' ';
+      }
+      text += r.text;
+      prev = r;
+    }
+    const h = Math.max(...seg.runs.map(r => r.h));
+    return {
+      text,
+      x: first.x,
+      y: seg.y,
+      w: (last.x + last.w) - first.x,
+      h,
+      size: h,
+      family: first.family,
+      bold: seg.runs.every(r => r.bold)
+    };
+  }).filter(l => l.text);
+}
+
+// Which line sits under this point, in PDF user space.
+function textLineAt(pageIdx, pt) {
+  const view = pageViews[pageIdx];
+  if (!view || !view.textLines) return null;
+  for (const line of view.textLines) {
+    const pad = line.h * 0.3;
+    if (pt.x >= line.x - pad && pt.x <= line.x + line.w + pad &&
+        pt.y >= line.y - pad && pt.y <= line.y + line.h + pad) {
+      return line;
+    }
+  }
+  return null;
+}
+
+// Read the page colours around a line so the cover blends in and the replacement
+// keeps the original ink colour, instead of assuming black on white.
+function sampleLineColours(pageIdx, line) {
+  const view = pageViews[pageIdx];
+  const fallback = { bg: '#ffffff', fg: '#000000' };
+  if (!view) return fallback;
+  try {
+    const dpr = window.devicePixelRatio || 1;
+    const ctx = view.pdfCanvas.getContext('2d', { willReadFrequently: true });
+    const [vx1, vy1] = view.viewport.convertToViewportPoint(line.x, line.y + line.h);
+    const [vx2, vy2] = view.viewport.convertToViewportPoint(line.x + line.w, line.y);
+    const x = Math.min(vx1, vx2) * dpr;
+    const y = Math.min(vy1, vy2) * dpr;
+    const w = Math.max(4, Math.abs(vx2 - vx1) * dpr);
+    const h = Math.max(4, Math.abs(vy2 - vy1) * dpr);
+
+    const data = ctx.getImageData(
+      Math.max(0, Math.floor(x - 2)), Math.max(0, Math.floor(y - 2)),
+      Math.min(view.pdfCanvas.width - 1, Math.ceil(w + 4)),
+      Math.min(view.pdfCanvas.height - 1, Math.ceil(h + 4))
+    ).data;
+
+    // Lightest pixel reads as the background, darkest as the ink.
+    let light = [0, 0, 0], lightL = -1, dark = [255, 255, 255], darkL = 256;
+    for (let i = 0; i < data.length; i += 4) {
+      const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (l > lightL) { lightL = l; light = [r, g, b]; }
+      if (l < darkL) { darkL = l; dark = [r, g, b]; }
+    }
+    const hex = ([r, g, b]) =>
+      '#' + [r, g, b].map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
+    return { bg: hex(light), fg: hex(dark) };
+  } catch {
+    return fallback;
+  }
+}
+
+// pdf.js reports a generic family; map it onto a base-14 face we can embed.
+function standardFontFor(family, bold) {
+  const f = String(family || '').toLowerCase();
+  if (f.includes('mono') || f.includes('courier')) {
+    return bold ? StandardFonts.CourierBold : StandardFonts.Courier;
+  }
+  if (f.includes('serif') && !f.includes('sans')) {
+    return bold ? StandardFonts.TimesRomanBold : StandardFonts.TimesRoman;
+  }
+  return bold ? StandardFonts.HelveticaBold : StandardFonts.Helvetica;
+}
+
+function cssFontFor(family, bold) {
+  const f = String(family || '').toLowerCase();
+  const stack = f.includes('mono') || f.includes('courier') ? 'Courier New, monospace'
+    : (f.includes('serif') && !f.includes('sans')) ? 'Times New Roman, serif'
+    : 'Helvetica, Arial, sans-serif';
+  return { stack, weight: bold ? '700' : '400' };
+}
+
+let activeTextEdit = null;
+
+function beginTextEdit(pageIdx, pdfPt) {
+  const line = textLineAt(pageIdx, pdfPt);
+  if (!line) {
+    setStatus('No editable text there — click directly on a line of text');
+    return;
+  }
+  closeTextEdit();
+
+  const view = pageViews[pageIdx];
+  const colours = sampleLineColours(pageIdx, line);
+  const [vx, vy] = view.viewport.convertToViewportPoint(line.x, line.y + line.h);
+  const css = cssFontFor(line.family, line.bold);
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.id = 'text-edit-box';
+  input.value = line.text;
+  input.style.left = `${vx}px`;
+  input.style.top = `${vy}px`;
+  input.style.width = `${Math.max(60, line.w * state.zoom + 24)}px`;
+  input.style.height = `${line.h * state.zoom * 1.5}px`;
+  input.style.fontSize = `${line.size * state.zoom}px`;
+  input.style.fontFamily = css.stack;
+  input.style.fontWeight = css.weight;
+  input.style.color = colours.fg;
+  input.style.background = colours.bg;
+  view.container.appendChild(input);
+  setTimeout(() => { input.focus(); input.select(); }, 0);
+
+  activeTextEdit = { pageIdx, line, colours, input };
+
+  let committed = false;
+  const commit = () => {
+    // Enter commits and removes the box, which fires blur and would commit again.
+    if (committed) return;
+    committed = true;
+    const next = input.value;
+    const edit = activeTextEdit;
+    closeTextEdit();
+    if (!edit || next === edit.line.text) return;
+
+    state.pages[edit.pageIdx].annotations.push({
+      type: 'textedit',
+      x: edit.line.x, y: edit.line.y, w: edit.line.w, h: edit.line.h,
+      size: edit.line.size,
+      text: next,
+      original: edit.line.text,
+      color: edit.colours.fg,
+      bg: edit.colours.bg,
+      family: edit.line.family,
+      bold: edit.line.bold
+    });
+    state.undoStack.push({
+      action: 'add', pageIdx: edit.pageIdx,
+      annoIdx: state.pages[edit.pageIdx].annotations.length - 1
+    });
+    markDirty();
+    updateToolbar();
+    drawAnnotations(edit.pageIdx);
+    setStatus('Text replaced — the original characters stay in the file until you apply it as a redaction');
+  };
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') commit();
+    if (e.key === 'Escape') closeTextEdit();
+    e.stopPropagation();
+  });
+  input.addEventListener('blur', commit);
+}
+
+function closeTextEdit() {
+  const el = $('text-edit-box');
+  if (el && el.parentNode) el.parentNode.removeChild(el);
+  activeTextEdit = null;
+}
+
+function hasTextEdits() {
+  return state.pages.some(p => p.annotations.some(a => a.type === 'textedit'));
+}
+
+// Turn every text replacement into a redaction too, so the original characters
+// are genuinely removed rather than merely covered.
+async function applyTextEditsPermanently() {
+  const edits = [];
+  state.pages.forEach((p, i) => {
+    p.annotations.filter(a => a.type === 'textedit').forEach(a => edits.push({ i, a }));
+  });
+  if (!edits.length) { setStatus('No text replacements to apply'); return; }
+
+  const ok = await confirmModal({
+    title: 'Apply text replacements permanently',
+    body: `${edits.length} replacement${edits.length === 1 ? '' : 's'} will be burned in and the original text removed. ` +
+          'The affected pages become flattened images, so they stop being selectable text. This cannot be undone in the saved file.',
+    okLabel: 'Apply and save a copy'
+  });
+  if (!ok) return;
+
+  // A redaction over each replaced line makes the rasteriser remove the original;
+  // the replacement text is drawn back on top afterwards.
+  const added = [];
+  for (const { i, a } of edits) {
+    const pad = a.h * 0.25;
+    const mark = {
+      type: 'redact', __fromTextEdit: true,
+      x1: a.x - pad, y1: a.y - pad,
+      x2: a.x + a.w + pad, y2: a.y + a.h + pad,
+      coverColor: a.bg
+    };
+    state.pages[i].annotations.push(mark);
+    added.push({ i, mark });
+  }
+
+  try {
+    await applyRedactionsAndSave({ skipConfirm: true });
+  } finally {
+    // The marks were scaffolding for the export only.
+    for (const { i, mark } of added) {
+      const idx = state.pages[i].annotations.indexOf(mark);
+      if (idx >= 0) state.pages[i].annotations.splice(idx, 1);
+    }
+    drawAnnotations(state.currentPage);
+  }
+}
+
+// ---------------- Headers, footers and Bates numbering ----------------
+
+// Tokens resolved per page when the stamp is drawn.
+function resolveStampText(tpl, pageIdx) {
+  return String(tpl)
+    .replace(/\{page\}/gi, String(pageIdx + 1))
+    .replace(/\{pages\}/gi, String(state.pages.length))
+    .replace(/\{date\}/gi, new Date().toLocaleDateString())
+    .replace(/\{filename\}/gi, basename(state.filePath) || 'untitled.pdf');
+}
+
+function batesLabel(pageIdx) {
+  const b = state.bates;
+  if (!b) return '';
+  const n = b.start + pageIdx;
+  return `${b.prefix || ''}${String(n).padStart(b.digits || 6, '0')}${b.suffix || ''}`;
+}
+
+// Every stamp this page carries, as {text, x, y, size} in PDF user space.
+function stampsForPage(pageIdx, pageWidth, pageHeight, measure) {
+  const out = [];
+  const margin = 36;
+  const place = (text, align, y, size) => {
+    if (!text) return;
+    const w = measure(text, size);
+    const x = align === 'left' ? margin
+      : align === 'right' ? pageWidth - margin - w
+      : (pageWidth - w) / 2;
+    out.push({ text, x, y, size });
+  };
+
+  if (state.header) {
+    const size = state.header.size || 9;
+    for (const align of ['left', 'center', 'right']) {
+      place(resolveStampText(state.header[align] || '', pageIdx), align,
+        pageHeight - margin + size * 0.2, size);
+    }
+  }
+  if (state.footer) {
+    const size = state.footer.size || 9;
+    for (const align of ['left', 'center', 'right']) {
+      place(resolveStampText(state.footer[align] || '', pageIdx), align,
+        margin - size * 1.2, size);
+    }
+  }
+  if (state.bates) {
+    const size = state.bates.size || 9;
+    const y = state.bates.position === 'top' ? pageHeight - margin + size * 0.2 : margin - size * 1.2;
+    place(batesLabel(pageIdx), state.bates.align || 'right', y, size);
+  }
+  return out;
+}
+
+async function configureHeaderFooter(which) {
+  if (!state.pages.length) return;
+  const existing = which === 'header' ? state.header : state.footer;
+  const answer = await askRange({
+    title: which === 'header' ? 'Header' : 'Footer',
+    note: 'Enter left | centre | right, separated by "|". Tokens: {page} {pages} {date} {filename}. Leave empty to remove.',
+    value: existing ? [existing.left || '', existing.center || '', existing.right || ''].join(' | ') : '',
+    placeholder: '{filename} | | Page {page} of {pages}',
+    okLabel: 'Apply'
+  });
+  if (answer === null) return;
+
+  if (!answer.trim()) {
+    if (which === 'header') state.header = null; else state.footer = null;
+  } else {
+    const [left = '', center = '', right = ''] = answer.split('|').map(s => s.trim());
+    const cfg = { left, center, right, size: 9 };
+    if (which === 'header') state.header = cfg; else state.footer = cfg;
+  }
+  markDirty();
+  redrawAllAnnotations();
+  updateToolbar();
+  setStatus(`${which === 'header' ? 'Header' : 'Footer'} ${answer.trim() ? 'applied' : 'removed'}`);
+}
+
+async function configureBates() {
+  if (!state.pages.length) return;
+  const b = state.bates;
+  const answer = await askRange({
+    title: 'Bates numbering',
+    note: 'Enter prefix, start number, digits (comma separated). Example: ABC-, 1, 6. Leave empty to remove.',
+    value: b ? `${b.prefix || ''}, ${b.start}, ${b.digits}` : 'ABC-, 1, 6',
+    placeholder: 'ABC-, 1, 6',
+    okLabel: 'Apply'
+  });
+  if (answer === null) return;
+
+  if (!answer.trim()) {
+    state.bates = null;
+  } else {
+    const [prefix = '', start = '1', digits = '6'] = answer.split(',').map(s => s.trim());
+    const s = parseInt(start, 10);
+    const d = parseInt(digits, 10);
+    if (isNaN(s) || isNaN(d) || d < 1 || d > 12) {
+      setStatus('Bates: start must be a number and digits between 1 and 12');
+      return;
+    }
+    state.bates = { prefix, start: s, digits: d, align: 'right', position: 'bottom', size: 9 };
+  }
+  markDirty();
+  redrawAllAnnotations();
+  updateToolbar();
+  setStatus(state.bates
+    ? `Bates numbering from ${batesLabel(0)} to ${batesLabel(state.pages.length - 1)}`
+    : 'Bates numbering removed');
+}
+
+// ---------------- Redaction ----------------
+
+function hasRedactions() {
+  return state.pages.some(p => p.annotations.some(a => a.type === 'redact'));
+}
+
+function redactedPageIndices() {
+  const out = [];
+  state.pages.forEach((p, i) => {
+    if (p.annotations.some(a => a.type === 'redact')) out.push(i);
+  });
+  return out;
+}
+
+// Covering text with a black box leaves the text in the file. The only way to
+// be sure it is gone is to discard the page's real content: each redacted page
+// is re-rendered to an image with the boxes burned in, and that image replaces
+// the page. Redacted pages therefore stop being searchable text.
+async function applyRedactionsAndSave({ skipConfirm = false } = {}) {
+  if (!state.pages.length) return;
+  const pages = redactedPageIndices();
+  if (!pages.length) { setStatus('Nothing marked for redaction'); return; }
+
+  const ok = skipConfirm || await confirmModal({
+    title: 'Apply redactions',
+    body: `${pages.length} page${pages.length === 1 ? '' : 's'} will be replaced by a flattened image with the marked areas blacked out. ` +
+          'The text underneath is permanently removed, and those pages stop being selectable text. This cannot be undone in the saved file.',
+    okLabel: 'Apply and save a copy'
+  });
+  if (!ok) return;
+
+  setStatus('Applying redactions…');
+  try {
+    const srcDoc = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    if (state.formFields.length) {
+      try { const f = srcDoc.getForm(); f.updateFieldAppearances(); f.flatten(); } catch { /* none */ }
+    }
+
+    const out = await PDFDocument.create();
+    const font = await out.embedFont(StandardFonts.Helvetica);
+
+    const task = pdfjsLib.getDocument({
+      data: state.originalBytes.slice(0),
+      ...(state.password ? { password: state.password } : {})
+    });
+    const jsDoc = await task.promise;
+
+    try {
+      for (let i = 0; i < state.pages.length; i++) {
+        const entry = state.pages[i];
+        const redactions = entry.annotations.filter(a => a.type === 'redact');
+
+        if (!redactions.length) {
+          const [copied] = await out.copyPages(srcDoc, [entry.srcIndex]);
+          out.addPage(copied);
+          if (entry.extraRotation) {
+            copied.setRotation(degrees(((copied.getRotation().angle || 0) + entry.extraRotation) % 360));
+          }
+          await drawAnnotationsOnPage(out, copied, entry, font, i);
+          continue;
+        }
+
+        // Rasterise the page with the redaction boxes painted in.
+        const page = await jsDoc.getPage(entry.srcIndex + 1);
+        const rotation = (page.rotate + entry.extraRotation) % 360;
+        const scale = 200 / 72;
+        const viewport = page.getViewport({ scale, rotation });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        const ctx = canvas.getContext('2d');
+        await page.render({ canvasContext: ctx, viewport }).promise;
+
+        for (const r of redactions) {
+          // Text replacements cover with the page colour, not black.
+          ctx.fillStyle = r.coverColor || '#000000';
+          const [ax, ay] = viewport.convertToViewportPoint(Math.min(r.x1, r.x2), Math.max(r.y1, r.y2));
+          const [bx, by] = viewport.convertToViewportPoint(Math.max(r.x1, r.x2), Math.min(r.y1, r.y2));
+          ctx.fillRect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay));
+        }
+
+        const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+        const img = await out.embedPng(await blob.arrayBuffer());
+        const unscaled = page.getViewport({ scale: 1, rotation });
+        const newPage = out.addPage([unscaled.width, unscaled.height]);
+        newPage.drawImage(img, { x: 0, y: 0, width: unscaled.width, height: unscaled.height });
+
+        // Non-redaction markup still belongs on the page.
+        const rest = { ...entry, annotations: entry.annotations.filter(a => a.type !== 'redact'), extraRotation: 0 };
+        await drawAnnotationsOnPage(out, newPage, rest, font, i);
+      }
+    } finally {
+      await jsDoc.destroy();
+    }
+
+    stampMetadata(out);
+    const bytes = await out.save();
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfAs(`${base}-redacted.pdf`, bytes);
+    setStatus(saved
+      ? `Redacted ${pages.length} page${pages.length === 1 ? '' : 's'} — saved as ${basename(saved)}`
+      : '');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Redaction failed: ${err.message}`);
+  }
+}
+
+// ---------------- Password protection ----------------
+
+async function saveProtectedCopy() {
+  if (!state.pages.length) return;
+  const pw = await promptPassword({
+    title: 'Protect with a password',
+    note: 'The saved copy will require this password to open. Store it somewhere safe — it cannot be recovered from the file.'
+  });
+  if (!pw) return;
+
+  setStatus('Encrypting…');
+  try {
+    const { bytes } = await buildPdfBytes();
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfProtected(`${base}-protected.pdf`, bytes, pw);
+    setStatus(saved ? `Password-protected copy saved as ${basename(saved)}` : '');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Could not protect: ${err.message}`);
+  }
+}
+
+// ---------------- Small shared dialogs ----------------
+
+function confirmModal({ title, body, okLabel = 'OK' }) {
+  return new Promise((resolve) => {
+    const modal = $('confirm-modal');
+    $('confirm-title').textContent = title;
+    $('confirm-body').textContent = body;
+    $('confirm-ok').textContent = okLabel;
+    modal.classList.remove('hidden');
+    const done = (v) => {
+      modal.classList.add('hidden');
+      $('confirm-ok').removeEventListener('click', ok);
+      $('confirm-cancel').removeEventListener('click', cancel);
+      resolve(v);
+    };
+    const ok = () => done(true);
+    const cancel = () => done(false);
+    $('confirm-ok').addEventListener('click', ok);
+    $('confirm-cancel').addEventListener('click', cancel);
+  });
+}
+
+function promptPassword({ title, note }) {
+  return new Promise((resolve) => {
+    const modal = $('setpw-modal');
+    $('setpw-title').textContent = title;
+    $('setpw-note').textContent = note;
+    const a = $('setpw-input');
+    const b = $('setpw-confirm');
+    const err = $('setpw-error');
+    a.value = ''; b.value = '';
+    err.classList.add('hidden');
+    modal.classList.remove('hidden');
+    setTimeout(() => a.focus(), 0);
+
+    const done = (v) => {
+      modal.classList.add('hidden');
+      $('setpw-ok').removeEventListener('click', ok);
+      $('setpw-cancel').removeEventListener('click', cancel);
+      resolve(v);
+    };
+    const ok = () => {
+      if (!a.value) { err.textContent = 'Enter a password.'; err.classList.remove('hidden'); return; }
+      if (a.value !== b.value) { err.textContent = 'The two passwords do not match.'; err.classList.remove('hidden'); return; }
+      done(a.value);
+    };
+    const cancel = () => done(null);
+    $('setpw-ok').addEventListener('click', ok);
+    $('setpw-cancel').addEventListener('click', cancel);
+  });
 }
 
 // ---------------- Watermark ----------------
@@ -1243,10 +2749,19 @@ function removeWatermark() {
 function updateToolbar() {
   const has = state.pages.length > 0;
   ['btn-save', 'btn-export', 'btn-rotate-l', 'btn-rotate-r', 'btn-page-up', 'btn-page-down',
-   'btn-delete-page', 'btn-watermark', 'btn-sign2']
+   'btn-delete-page', 'btn-watermark', 'btn-sign2', 'btn-insert-blank', 'btn-extract',
+   'btn-split', 'btn-insert-pdf', 'btn-export-images',
+   'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
+   'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
+  const marked = has && hasRedactions();
+  $('btn-apply-redactions').disabled = !marked;
+  $('btn-apply-textedits').disabled = !(has && hasTextEdits());
+  $('protect-info').textContent = marked
+    ? 'Marked areas are only removed by “Apply Redactions”; a normal save just paints over them.'
+    : '';
   $('btn-fill-form').disabled = !has || !state.formFields.length;
   $('form-info').textContent = has
     ? (state.formFields.length ? `${state.formFields.length} fillable field${state.formFields.length === 1 ? '' : 's'} detected` : 'No form fields in this document')
@@ -1258,12 +2773,13 @@ function setTool(tool) {
   document.querySelectorAll('.tool').forEach(b => b.classList.remove('active'));
   $(`tool-${tool === 'ink' ? 'draw' : tool}`)?.classList.add('active');
   document.querySelectorAll('.anno-layer').forEach(c => { c.className = `anno-layer tool-${tool}`; });
+  applyToolPointerEventsAll();
   if (tool !== 'select') { state.selected = null; redrawAllAnnotations(); }
 }
 
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
-  ['home', 'organize', 'form', 'tools'].forEach(n =>
+  ['home', 'edit', 'organize', 'convert', 'form', 'protect', 'tools'].forEach(n =>
     $(`ribbon-${n}`).classList.toggle('hidden', n !== name));
 }
 
@@ -1296,8 +2812,31 @@ function wireUp() {
   $('btn-open-big')?.addEventListener('click', openViaDialog);
   $('btn-save').addEventListener('click', () => save(false));
   $('btn-export').addEventListener('click', () => save(true));
-  $('btn-merge').addEventListener('click', mergePdfs);
-  $('btn-merge2').addEventListener('click', mergePdfs);
+  $('btn-merge').addEventListener('click', openMergeDialog);
+  $('btn-merge2').addEventListener('click', openMergeDialog);
+  // find bar
+  let searchTimer = null;
+  $('search-input').addEventListener('input', (e) => {
+    clearTimeout(searchTimer);
+    const q = e.target.value;
+    searchTimer = setTimeout(() => runSearch(q), 220);
+  });
+  $('search-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); gotoMatch(searchState.current + (e.shiftKey ? -1 : 1)); }
+    if (e.key === 'Escape') { e.preventDefault(); closeSearch(); }
+    e.stopPropagation();
+  });
+  $('search-case').addEventListener('change', (e) => {
+    searchState.caseSensitive = e.target.checked;
+    runSearch($('search-input').value);
+  });
+  $('search-prev').addEventListener('click', () => gotoMatch(searchState.current - 1));
+  $('search-next').addEventListener('click', () => gotoMatch(searchState.current + 1));
+  $('search-close').addEventListener('click', closeSearch);
+
+  $('merge-add').addEventListener('click', addFilesToMerge);
+  $('merge-cancel').addEventListener('click', closeMergeDialog);
+  $('merge-go').addEventListener('click', runMerge);
 
   // tools
   $('tool-select').addEventListener('click', () => setTool('select'));
@@ -1325,6 +2864,23 @@ function wireUp() {
   $('btn-page-up').addEventListener('click', () => moveCurrentPage(-1));
   $('btn-page-down').addEventListener('click', () => moveCurrentPage(1));
   $('btn-delete-page').addEventListener('click', deleteCurrentPage);
+  $('btn-insert-blank').addEventListener('click', insertBlankPage);
+  $('btn-extract').addEventListener('click', extractPages);
+  $('btn-split').addEventListener('click', splitIntoFiles);
+  $('btn-insert-pdf').addEventListener('click', insertPagesFromFile);
+  $('btn-export-images').addEventListener('click', exportPagesAsImages);
+  $('btn-to-word').addEventListener('click', () => exportAsText('docx'));
+  $('btn-to-rtf').addEventListener('click', () => exportAsText('rtf'));
+  $('btn-to-txt').addEventListener('click', () => exportAsText('txt'));
+  $('btn-to-images').addEventListener('click', exportPagesAsImages);
+  $('tool-redact').addEventListener('click', () => setTool('redact'));
+  $('tool-edittext').addEventListener('click', () => setTool('edittext'));
+  $('btn-apply-textedits').addEventListener('click', applyTextEditsPermanently);
+  $('btn-apply-redactions').addEventListener('click', applyRedactionsAndSave);
+  $('btn-protect').addEventListener('click', saveProtectedCopy);
+  $('btn-bates').addEventListener('click', configureBates);
+  $('btn-header').addEventListener('click', () => configureHeaderFooter('header'));
+  $('btn-footer').addEventListener('click', () => configureHeaderFooter('footer'));
 
   // theme
   const applyTheme = (dark) => {
@@ -1357,12 +2913,14 @@ function wireUp() {
   $('rp-text').addEventListener('click', () => { switchTab('home'); setTool('text'); });
   $('rp-highlight').addEventListener('click', () => { switchTab('home'); setTool('highlight'); });
   $('rp-watermark').addEventListener('click', addWatermark);
-  $('rp-merge').addEventListener('click', mergePdfs);
+  $('rp-merge').addEventListener('click', openMergeDialog);
 
   // keyboard
   document.addEventListener('keydown', (e) => {
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); openSearch(); return; }
+    if (e.key === 'Escape' && !$('search-bar').classList.contains('hidden')) { closeSearch(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); }
     if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.shiftKey && e.key === 'Z'))) { e.preventDefault(); redo(); }
     if (e.key === 'Delete' || e.key === 'Backspace') deleteSelectedAnnotation();
@@ -1387,15 +2945,15 @@ function wireUp() {
   }, { passive: true });
 
   // menu / open-with
-  window.api.onOpenPath(async ({ filePath, data, selftest }) => {
-    if (selftest) enableTestHooks();
+  window.api.onOpenPath(async ({ filePath, data, selftest, hooks }) => {
+    if (selftest || hooks) enableTestHooks();
     await loadPdf(filePath, data);
     if (selftest) runSelfTest();
   });
   window.api.onMenu('menu:open', openViaDialog);
   window.api.onMenu('menu:save', () => save(false));
   window.api.onMenu('menu:saveas', () => save(true));
-  window.api.onMenu('menu:merge', mergePdfs);
+  window.api.onMenu('menu:merge', openMergeDialog);
 
   wireSignatureModal();
   switchPanel('recent');
@@ -1407,13 +2965,24 @@ setStatus('Ready');
 
 // Attached only under --selftest so release builds expose no internals.
 function enableTestHooks() {
-  window.__quickpdf = { state, buildPdfBytes, loadPdf, structureChanged, deleteCurrentPage };
+  window.__quickpdf = { state, buildPdfBytes, loadPdf, structureChanged, deleteCurrentPage,
+    openMergeDialog, renderMergeList, runMerge, mergeQueueRef: () => mergeQueue,
+    runSearchProxy: runSearch, gotoMatch, setToolProxy: setTool,
+    searchStateRef: () => searchState,
+    pdfjsRef: () => pdfjsLib,
+    extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
+    applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
+    beginTextEdit, applyTextEditsPermanently, hasTextEdits, groupTextLines,
+    pageViewsRef: () => pageViews, saveProxy: save,
+    parsePageRange, extractPages, splitIntoFiles, insertPagesFromFile,
+    insertBlankPage, exportPagesAsImages };
 }
 
 // Exercises all three save paths against the loaded document. Run with --selftest.
 async function runSelfTest() {
   const line = (m) => console.log('SELFTEST ' + m);
-  const reload = async (d) => PDFDocument.load(d);
+  // updateMetadata defaults to true and would rewrite Producer before we read it
+  const reload = async (d) => PDFDocument.load(d, { updateMetadata: false });
   try {
     // Path 1 — in-place: form values written, fields must stay live
     if (state.formFields.length) {
@@ -1424,6 +2993,7 @@ async function runSelfTest() {
     let r = await buildPdfBytes();
     let d = await reload(r.bytes);
     line(`path1 mode=${r.mode} pages=${d.getPageCount()} liveFields=${d.getForm().getFields().length} ` +
+         `producer="${d.getProducer()}" ` +
          `value="${state.formFields.length ? d.getForm().getTextField(state.formFields[0].name).getText() : 'n/a'}" ` +
          `ms=${Math.round(performance.now() - t)}`);
 
