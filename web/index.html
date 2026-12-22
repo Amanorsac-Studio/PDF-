@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Edit, annotate, fill and organise PDFs in your browser. Files never leave your device." />
+  <title>QuickPDF Editor</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Top bar: tabs -->
+  <header id="topbar" role="banner">
+    <div class="brand">
+      <div class="brand-logo">Q</div>
+    </div>
+    <nav id="tabs" role="tablist" aria-label="Workspace sections">
+      <button class="tab active" data-tab="home" role="tab" aria-selected="true">Home</button>
+      <button class="tab" data-tab="edit" role="tab" aria-selected="false">Edit</button>
+      <button class="tab" data-tab="organize" role="tab" aria-selected="false">Organize</button>
+      <button class="tab" data-tab="convert" role="tab" aria-selected="false">Convert</button>
+      <button class="tab" data-tab="form" role="tab" aria-selected="false">Form</button>
+      <button class="tab" data-tab="protect" role="tab" aria-selected="false">Protect</button>
+      <button class="tab" data-tab="tools" role="tab" aria-selected="false">Tools</button>
+    </nav>
+    <div class="topbar-right">
+      <button id="btn-theme" class="icon-btn" title="Toggle dark mode">🌙</button>
+      <button id="btn-undo" class="icon-btn" title="Undo (Ctrl+Z)">↩</button>
+      <button id="btn-redo" class="icon-btn" title="Redo (Ctrl+Y)">↪</button>
+    </div>
+  </header>
+
+  <!-- Ribbon: tool row -->
+  <div id="ribbon" role="toolbar" aria-label="Tools">
+    <div class="ribbon-row" id="ribbon-home">
+      <button id="tool-select" class="rtool tool active" title="Select / move annotations (V)" aria-pressed="true"><span class="ri">🖱</span> Select</button>
+      <button id="tool-text" class="rtool tool" title="Click on page to add text (T)" aria-pressed="false"><span class="ri">🅣</span> Add Text</button>
+      <button id="tool-image" class="rtool" title="Insert an image onto the current page"><span class="ri">🖼</span> Add Image</button>
+      <button id="tool-highlight" class="rtool tool" title="Highlighter (H)" aria-pressed="false"><span class="ri">🖍</span> Highlight</button>
+      <button id="tool-rect" class="rtool tool" title="Draw a rectangle" aria-pressed="false"><span class="ri">▭</span> Rectangle</button>
+      <button id="tool-ellipse" class="rtool tool" title="Draw an ellipse" aria-pressed="false"><span class="ri">◯</span> Ellipse</button>
+      <button id="tool-draw" class="rtool tool" title="Freehand pen (D)" aria-pressed="false"><span class="ri">✏️</span> Draw</button>
+      <button id="tool-eraser" class="rtool tool" title="Click an annotation to erase it" aria-pressed="false"><span class="ri">◫</span> Eraser</button>
+      <button id="btn-sign" class="rtool" title="Draw your signature and place it"><span class="ri">✒️</span> Sign</button>
+      <div class="ribbon-sep"></div>
+      <label class="rlabel">Color <input type="color" id="color-picker" value="#e03131" aria-label="Annotation colour" /></label>
+      <label class="rlabel">Size
+        <select id="size-picker">
+          <option value="10">10</option><option value="12">12</option>
+          <option value="14">14</option><option value="16" selected>16</option>
+          <option value="20">20</option><option value="24">24</option>
+          <option value="32">32</option><option value="48">48</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="ribbon-row hidden" id="ribbon-edit">
+      <button id="tool-edittext" class="rtool tool" title="Click a line of text to rewrite it" disabled aria-pressed="false"><span class="ri">✏️</span> Edit Text</button>
+      <button id="btn-apply-textedits" class="rtool" disabled><span class="ri">🔒</span> Apply Permanently…</button>
+      <span id="edit-info" class="rlabel" style="max-width:430px">Replacements are redrawn in an embedded font. Until applied permanently the original characters remain in the file.</span>
+    </div>
+
+    <div class="ribbon-row hidden" id="ribbon-organize">
+      <button id="btn-rotate-l" class="rtool" disabled><span class="ri">⟲</span> Rotate Left</button>
+      <button id="btn-rotate-r" class="rtool" disabled><span class="ri">⟳</span> Rotate Right</button>
+      <button id="btn-page-up" class="rtool" disabled><span class="ri">⬆</span> Move Up</button>
+      <button id="btn-page-down" class="rtool" disabled><span class="ri">⬇</span> Move Down</button>
+      <button id="btn-delete-page" class="rtool" disabled><span class="ri">🗑</span> Delete Page</button>
+      <button id="btn-insert-blank" class="rtool" disabled><span class="ri">➕</span> Blank Page</button>
+      <div class="ribbon-sep"></div>
+      <button id="btn-merge" class="rtool"><span class="ri">🧩</span> Merge PDFs</button>
+      <button id="btn-extract" class="rtool" disabled><span class="ri">✂️</span> Extract Pages</button>
+      <button id="btn-split" class="rtool" disabled><span class="ri">🪓</span> Split</button>
+      <button id="btn-insert-pdf" class="rtool" disabled><span class="ri">📥</span> Insert from PDF</button>
+      <button id="btn-crop" class="rtool" disabled><span class="ri">✂️</span> Crop Pages…</button>
+      <button id="btn-crop-clear" class="rtool" disabled><span class="ri">↺</span> Clear Crop</button>
+      <button id="btn-export-images" class="rtool" disabled><span class="ri">🖼</span> Export as Images</button>
+    </div>
+
+    <div class="ribbon-row hidden" id="ribbon-convert">
+      <button id="btn-to-word" class="rtool" disabled><span class="ri">📝</span> To Word (.docx)</button>
+      <button id="btn-to-rtf" class="rtool" disabled><span class="ri">📄</span> To RTF</button>
+      <button id="btn-to-txt" class="rtool" disabled><span class="ri">🔤</span> To Plain Text</button>
+      <div class="ribbon-sep"></div>
+      <button id="btn-to-images" class="rtool" disabled><span class="ri">🖼</span> To Images</button>
+      <span class="rlabel" style="max-width:340px">Text and headings are extracted; the original page layout is not reproduced.</span>
+    </div>
+
+    <div class="ribbon-row hidden" id="ribbon-form">
+      <button id="btn-fill-form" class="rtool" disabled><span class="ri">📝</span> Fill Form Fields</button>
+      <button id="btn-sign2" class="rtool" disabled><span class="ri">✒️</span> Sign Document</button>
+      <div class="ribbon-sep"></div>
+      <label class="rlabel" title="Off = fields stay editable for the next person (best for government forms). On = values are permanently baked in.">
+        <input type="checkbox" id="chk-flatten" /> Flatten on save
+      </label>
+      <span id="form-info" class="rlabel"></span>
+    </div>
+
+    <div class="ribbon-row hidden" id="ribbon-protect">
+      <button id="tool-note" class="rtool tool" title="Click the page to leave a note" disabled aria-pressed="false"><span class="ri">💬</span> Sticky Note</button>
+      <button id="tool-redact" class="rtool tool" title="Drag over content to mark it for removal" disabled aria-pressed="false"><span class="ri">⬛</span> Mark Redaction</button>
+      <button id="btn-apply-redactions" class="rtool" disabled><span class="ri">🚫</span> Apply Redactions…</button>
+      <div class="ribbon-sep"></div>
+      <button id="btn-protect" class="rtool" disabled><span class="ri">🔒</span> Password Protect…</button>
+      <div class="ribbon-sep"></div>
+      <button id="btn-cert-sign" class="rtool" disabled><span class="ri">📜</span> Digital Signature…</button>
+      <button id="btn-check-sig" class="rtool" disabled><span class="ri">🔎</span> Check Signatures</button>
+      <div class="ribbon-sep"></div>
+      <button id="btn-bates" class="rtool" disabled><span class="ri">#️⃣</span> Bates Numbering…</button>
+      <button id="btn-header" class="rtool" disabled><span class="ri">⬆</span> Header…</button>
+      <button id="btn-footer" class="rtool" disabled><span class="ri">⬇</span> Footer…</button>
+      <span id="protect-info" class="rlabel"></span>
+    </div>
+
+    <div class="ribbon-row hidden" id="ribbon-tools">
+      <button id="btn-compare" class="rtool" disabled><span class="ri">⚖️</span> Compare with…</button>
+      <button id="btn-ocr" class="rtool" disabled><span class="ri">🔍</span> Recognise Text (OCR)…</button>
+      <button id="btn-compress" class="rtool" disabled><span class="ri">🗜</span> Compress…</button>
+      <button id="btn-find-replace" class="rtool" disabled><span class="ri">🔁</span> Find &amp; Replace…</button>
+      <button id="btn-attach" class="rtool" disabled><span class="ri">📎</span> Attach Files…</button>
+      <button id="btn-list-attachments" class="rtool" disabled><span class="ri">📋</span> List Attachments</button>
+      <div class="ribbon-sep"></div>
+      <button id="btn-merge2" class="rtool"><span class="ri">🧩</span> Merge PDFs</button>
+      <button id="btn-watermark" class="rtool" disabled><span class="ri">💧</span> Add Watermark</button>
+      <button id="btn-watermark-remove" class="rtool" disabled><span class="ri">✕</span> Remove Watermark</button>
+    </div>
+
+    <div class="ribbon-export">
+      <span id="status" role="status" aria-live="polite"></span>
+      <button id="btn-print" class="btn-secondary" disabled title="Print (Ctrl+P)">🖨 Print</button>
+      <button id="btn-save" class="btn-secondary" disabled title="Save (Ctrl+S)">Save</button>
+      <button id="btn-export" class="btn-primary" disabled title="Save As (Ctrl+Shift+S)">Export</button>
+    </div>
+  </div>
+
+  <div id="doc-banner" class="hidden">
+    <span id="doc-banner-icon">⚠️</span>
+    <span id="doc-banner-text"></span>
+    <button id="doc-banner-close" class="icon-btn">✕</button>
+  </div>
+
+  <div id="main">
+    <!-- Left nav -->
+    <aside id="leftnav" role="navigation" aria-label="Library">
+      <button id="btn-new-images" class="nav-item"><span class="ni">🖼</span> New from Images</button>
+      <button id="btn-new-blank" class="nav-item"><span class="ni">📄</span> New Blank</button>
+      <button id="btn-open" class="btn-open">＋ Open PDF</button>
+      <button class="nav-item active" data-panel="recent"><span class="ni">🕘</span> Recent</button>
+      <button class="nav-item" data-panel="starred"><span class="ni">⭐</span> Starred</button>
+      <button class="nav-item" id="nav-documents"><span class="ni">📁</span> Documents</button>
+      <button class="nav-item" data-panel="pages"><span class="ni">📄</span> Pages</button>
+      <button class="nav-item" data-panel="compare"><span class="ni">⚖️</span> Compare</button>
+      <button class="nav-item" data-panel="outline"><span class="ni">🔖</span> Outline</button>
+    </aside>
+
+    <!-- Switchable side panel -->
+    <section id="side-panel" aria-label="Side panel">
+      <div class="panel-head">
+        <span id="panel-title">Recent</span>
+        <button id="panel-close" class="icon-btn" title="Collapse panel">✕</button>
+      </div>
+      <div id="panel-content" role="list"></div>
+    </section>
+
+    <!-- Viewer -->
+    <section id="viewer-wrap" role="main" aria-label="Document">
+      <div id="search-bar" class="hidden" role="search" aria-label="Find in document">
+        <span class="sb-icon">🔍</span>
+        <input id="search-input" type="text" placeholder="Find in document" aria-label="Search text" />
+        <span id="search-count"></span>
+        <label class="sb-case" title="Match case"><input type="checkbox" id="search-case" /> Aa</label>
+        <button id="search-prev" class="icon-btn" title="Previous match (Shift+Enter)" disabled>∧</button>
+        <button id="search-next" class="icon-btn" title="Next match (Enter)" disabled>∨</button>
+        <button id="search-close" class="icon-btn" title="Close (Esc)">✕</button>
+      </div>
+      <div id="viewer">
+        <div id="empty-state">
+          <h1>QuickPDF Editor</h1>
+          <p>Open a PDF to get started, or merge several into one.</p>
+          <button id="btn-open-big">＋ Open a PDF</button>
+        </div>
+      </div>
+      <div id="pagebar" class="hidden" role="group" aria-label="Page navigation and zoom">
+        <button id="pb-prev" class="icon-btn" title="Previous page">∧</button>
+        <button id="pb-next" class="icon-btn" title="Next page">∨</button>
+        <input id="pb-page" type="text" value="1" aria-label="Current page number" />
+        <span id="pb-count">/ 0</span>
+        <div class="pb-sep"></div>
+        <button id="btn-zoom-out" class="icon-btn" title="Zoom out">−</button>
+        <span id="zoom-level">100%</span>
+        <button id="btn-zoom-in" class="icon-btn" title="Zoom in">＋</button>
+      </div>
+    </section>
+
+    <!-- Right panel: Quick View -->
+    <aside id="rightpanel" role="complementary" aria-label="Document details">
+      <div class="rp-title">Quick View</div>
+      <div class="rp-section">
+        <div class="rp-h">Document</div>
+        <div class="rp-row"><span>File Name</span><b id="qv-name">—</b></div>
+        <div class="rp-row"><span>File Size</span><b id="qv-size">—</b></div>
+        <div class="rp-row"><span>Pages</span><b id="qv-pages">—</b></div>
+        <div class="rp-row"><span>Modified</span><b id="qv-modified">—</b></div>
+      </div>
+      <div class="rp-section">
+        <div class="rp-h">Current Page</div>
+        <div class="rp-row"><span>Page Size</span><b id="qv-pagesize">—</b></div>
+        <div class="rp-row"><span>Orientation</span><b id="qv-orient">—</b></div>
+      </div>
+      <div class="rp-section">
+        <div class="rp-h">Edit Tools</div>
+        <button class="rp-btn" id="rp-text">🅣 Add Text</button>
+        <button class="rp-btn" id="rp-highlight">🖍 Highlight</button>
+        <button class="rp-btn" id="rp-watermark">💧 Add Watermark</button>
+        <button class="rp-btn" id="rp-merge">🧩 Merge PDFs</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Confirm modal -->
+  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-box" style="width:440px">
+      <div class="modal-title" id="confirm-title">Confirm</div>
+      <p class="modal-note" id="confirm-body"></p>
+      <div class="modal-actions">
+        <div style="flex:1"></div>
+        <button id="confirm-cancel" class="btn-secondary">Cancel</button>
+        <button id="confirm-ok" class="btn-primary">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Set password modal -->
+  <div id="setpw-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="setpw-title">
+    <div class="modal-box" style="width:420px">
+      <div class="modal-title" id="setpw-title">Protect with a password</div>
+      <p class="modal-note" id="setpw-note"></p>
+      <input type="password" id="setpw-input" class="modal-input" placeholder="Password" />
+      <input type="password" id="setpw-confirm" class="modal-input" placeholder="Confirm password" style="margin-top:8px" />
+      <p id="setpw-error" class="modal-note hidden" style="color:var(--danger)"></p>
+      <div class="modal-actions">
+        <div style="flex:1"></div>
+        <button id="setpw-cancel" class="btn-secondary">Cancel</button>
+        <button id="setpw-ok" class="btn-primary">Save protected copy</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Page range modal -->
+  <div id="range-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="range-title">
+    <div class="modal-box" style="width:420px">
+      <div class="modal-title" id="range-title">Pages</div>
+      <p class="modal-note" id="range-note"></p>
+      <input type="text" id="range-input" class="modal-input" />
+      <p id="range-error" class="modal-note hidden" style="color:var(--danger)"></p>
+      <div class="modal-actions">
+        <div style="flex:1"></div>
+        <button id="range-cancel" class="btn-secondary">Cancel</button>
+        <button id="range-ok" class="btn-primary">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Merge modal -->
+  <div id="merge-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="merge-title">
+    <div class="modal-box" style="width:540px">
+      <div class="modal-title" id="merge-title">🧩 Merge PDFs</div>
+      <p class="modal-note">Documents are combined top to bottom. Reorder them before merging.</p>
+      <div id="merge-list"></div>
+      <p id="merge-warn" class="modal-note hidden"></p>
+      <div class="modal-actions">
+        <button id="merge-add" class="btn-secondary">Add files…</button>
+        <div style="flex:1"></div>
+        <button id="merge-cancel" class="btn-secondary">Cancel</button>
+        <button id="merge-go" class="btn-primary">Merge</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Password modal -->
+  <div id="pw-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pw-title">
+    <div class="modal-box" style="width:400px">
+      <div class="modal-title" id="pw-title">🔒 This PDF is password-protected</div>
+      <p id="pw-msg" class="modal-note">Enter the open password to view and edit this document.</p>
+      <input type="password" id="pw-input" class="modal-input" placeholder="Password" />
+      <div class="modal-actions">
+        <div style="flex:1"></div>
+        <button id="pw-cancel" class="btn-secondary">Cancel</button>
+        <button id="pw-ok" class="btn-primary">Unlock</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Signature modal -->
+  <div id="sig-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="sig-title">
+    <div class="modal-box">
+      <div class="modal-title" id="sig-title">Draw your signature</div>
+      <canvas id="sig-canvas" width="560" height="200"></canvas>
+      <div class="modal-actions">
+        <button id="sig-clear" class="btn-secondary">Clear</button>
+        <div style="flex:1"></div>
+        <button id="sig-cancel" class="btn-secondary">Cancel</button>
+        <button id="sig-use" class="btn-primary">Place Signature</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="vendor/pdf-lib.min.js"></script>
+  <script src="web-api.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

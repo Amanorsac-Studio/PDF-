@@ -1,0 +1,492 @@
+<title>QuickPDF Editor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;450;500;600&display=swap">
+
+<style>
+  :root {
+    --paper:      #f7f7fb;
+    --surface:    #ffffff;
+    --surface-2:  #f1f1f7;
+    --ink:        #16161d;
+    --muted:      #6b6c7b;
+    --rule:       #e4e4ec;
+    --accent:     #4b3fd1;
+    --on-accent:  #ffffff;
+    --accent-soft:#eeecfc;
+    --hl:         #ffd84d;
+    --hl-ink:     #16161d;
+    --shadow:     0 1px 2px rgba(22,22,45,.05), 0 12px 32px rgba(22,22,45,.09);
+
+    --measure: 66ch;
+    --display: "Newsreader", Georgia, "Times New Roman", serif;
+    --body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+    --mono: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper:      #0f0f14;
+      --surface:    #17171e;
+      --surface-2:  #1e1e27;
+      --ink:        #ececf2;
+      --muted:      #9a9baa;
+      --rule:       #2a2a35;
+      --accent:     #9d92ff;
+      --on-accent:  #16161d;
+      --accent-soft:#221f3d;
+      --hl:         #f2c744;
+      --hl-ink:     #16161d;
+      --shadow:     0 1px 2px rgba(0,0,0,.5), 0 16px 40px rgba(0,0,0,.55);
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper:      #0f0f14;
+    --surface:    #17171e;
+    --surface-2:  #1e1e27;
+    --ink:        #ececf2;
+    --muted:      #9a9baa;
+    --rule:       #2a2a35;
+    --accent:     #9d92ff;
+    --on-accent:  #16161d;
+    --accent-soft:#221f3d;
+    --hl:         #f2c744;
+    --hl-ink:     #16161d;
+    --shadow:     0 1px 2px rgba(0,0,0,.5), 0 16px 40px rgba(0,0,0,.55);
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--body);
+    font-size: 17px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap { max-width: 1160px; margin: 0 auto; padding: 0 32px; }
+
+  h1, h2, h3 { font-family: var(--display); font-weight: 500; text-wrap: balance; margin: 0; }
+  p { margin: 0; }
+  a { color: inherit; }
+
+  .label {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  mark.mark {
+    background: linear-gradient(100deg, transparent 1%, var(--hl) 2%, var(--hl) 97%, transparent 99%);
+    color: var(--hl-ink);
+    padding: .04em .18em;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  /* ---------- masthead ---------- */
+  header.masthead {
+    border-bottom: 1px solid var(--rule);
+    background: var(--surface);
+  }
+  .masthead-in {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 24px; padding-block: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; font-weight: 600; letter-spacing: -.01em; }
+  .glyph {
+    width: 28px; height: 28px; border-radius: 7px;
+    background: var(--accent); color: var(--on-accent);
+    display: grid; place-items: center;
+    font-family: var(--display); font-size: 17px; font-weight: 600;
+  }
+  .masthead nav { display: flex; gap: 26px; }
+  .masthead nav a { text-decoration: none; color: var(--muted); font-size: 14.5px; }
+  .masthead nav a:hover { color: var(--ink); }
+
+  /* ---------- hero ---------- */
+  .hero { padding-block: 92px 60px; border-bottom: 1px solid var(--rule); }
+  .hero h1 {
+    font-size: clamp(44px, 6.4vw, 76px);
+    line-height: 1.02;
+    letter-spacing: -.025em;
+    margin-block: 20px 26px;
+    max-width: 15ch;
+  }
+  .hero .lede { font-size: 20px; color: var(--muted); max-width: 56ch; }
+  .hero .lede strong { color: var(--ink); font-weight: 500; }
+
+  .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 36px; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 9px;
+    padding: 13px 22px; border-radius: 9px;
+    font-size: 15px; font-weight: 500; text-decoration: none;
+    border: 1px solid var(--rule); background: var(--surface); color: var(--ink);
+    transition: transform .12s ease, border-color .12s ease;
+  }
+  .btn:hover { transform: translateY(-1px); border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .cta-note { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+
+  /* ---------- shots ---------- */
+  figure { margin: 0; }
+  .shot {
+    border: 1px solid var(--rule); border-radius: 12px; overflow: hidden;
+    background: var(--surface); box-shadow: var(--shadow); line-height: 0;
+  }
+  .shot img { display: block; width: 100%; height: auto; }
+  figcaption {
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+    margin-top: 12px; line-height: 1.5;
+  }
+  .hero-shot { margin-top: 56px; }
+
+  /* ---------- sections with margin rail ---------- */
+  section.band { border-bottom: 1px solid var(--rule); padding-block: 76px; }
+  .band-grid { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 56px; }
+  .rail { position: sticky; top: 32px; align-self: start; }
+  .rail .label { display: block; }
+  .rail::after {
+    content: ""; display: block; width: 26px; height: 2px;
+    background: var(--accent); margin-top: 12px;
+  }
+  .col { display: flex; flex-direction: column; gap: 28px; }
+  .col h2 { font-size: clamp(28px, 3.4vw, 38px); letter-spacing: -.02em; line-height: 1.12; }
+  .col p { max-width: var(--measure); color: var(--muted); }
+  .col p.tight { max-width: 58ch; }
+
+  /* ---------- save strategies table ---------- */
+  .table-scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 560px; font-size: 15px; }
+  th, td { text-align: left; padding: 14px 16px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  thead th {
+    font-family: var(--mono); font-size: 11px; letter-spacing: .12em;
+    text-transform: uppercase; color: var(--muted); font-weight: 500;
+    border-bottom: 1px solid var(--ink);
+  }
+  tbody th { font-weight: 500; color: var(--ink); white-space: nowrap; }
+  td { color: var(--muted); }
+  tbody tr:last-child th, tbody tr:last-child td { border-bottom: none; }
+
+  /* ---------- feature grid ---------- */
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 2px; background: var(--rule); border: 1px solid var(--rule); border-radius: 12px; overflow: hidden; }
+  .feature { background: var(--surface); padding: 22px 22px 26px; }
+  .feature h3 { font-family: var(--body); font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+  .feature p { font-size: 14.5px; color: var(--muted); line-height: 1.55; }
+
+  /* ---------- two-up ---------- */
+  .two-up { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 32px; }
+
+  /* ---------- platform cards ---------- */
+  .platforms { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px; }
+  .platform {
+    border: 1px solid var(--rule); border-radius: 12px; padding: 24px;
+    background: var(--surface); display: flex; flex-direction: column; gap: 10px;
+  }
+  .platform h3 { font-family: var(--body); font-size: 17px; font-weight: 600; }
+  .platform .spec { font-family: var(--mono); font-size: 12px; color: var(--muted); line-height: 1.7; }
+  .platform a { margin-top: 6px; align-self: flex-start; }
+
+  /* ---------- notes ---------- */
+  .notes { border-left: 2px solid var(--rule); padding-left: 22px; display: flex; flex-direction: column; gap: 14px; max-width: var(--measure); }
+  .notes p { font-size: 15px; }
+
+  /* ---------- footer ---------- */
+  footer { padding-block: 56px 72px; }
+  .foot-in { display: flex; flex-wrap: wrap; gap: 18px; justify-content: space-between; align-items: baseline; }
+  .foot-in p { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+
+  @media (max-width: 880px) {
+    .band-grid { grid-template-columns: 1fr; gap: 18px; }
+    .rail { position: static; }
+    .rail::after { display: none; }
+    .masthead nav { display: none; }
+    .hero { padding-block: 60px 44px; }
+    .wrap { padding: 0 20px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+
+<header class="masthead">
+  <div class="wrap masthead-in">
+    <div class="brand"><span class="glyph">Q</span> QuickPDF Editor</div>
+    <nav>
+      <a href="#saving">Saving</a>
+      <a href="#scans">Scans</a>
+      <a href="#forms">Forms</a>
+      <a href="#protect">Protect</a>
+      <a href="#features">Features</a>
+      <a href="#download">Download</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="wrap">
+      <span class="label">Windows &nbsp;·&nbsp; macOS &nbsp;·&nbsp; Chrome</span>
+      <h1>Edit the PDF. Keep the document.</h1>
+      <p class="lede">
+        Mark up, sign, fill, convert and reorganise PDFs on your own machine — scans included. Most editors
+        rebuild a file when they save it and quietly flatten everything inside.
+        QuickPDF doesn't — save a form here and
+        <strong><mark class="mark">the fields are still fields</mark></strong>.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="#download">Download for Windows</a>
+        <a class="btn" href="#download">Download for macOS</a>
+        <a class="btn" href="#download">Add to Chrome</a>
+      </div>
+      <p class="cta-note" style="margin-top:18px">No account · No upload · No telemetry</p>
+
+      <figure class="hero-shot">
+        <div class="shot"><img src="screenshots/01-editor.png" alt="QuickPDF Editor with a four-page service agreement open, page thumbnails at left and document details at right." width="1484" height="875"></div>
+        <figcaption>The editor with a service agreement open. Thumbnails left, tools across the top, document details right.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="band" id="saving">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Saving</span></div>
+      <div class="col">
+        <h2>Three ways to save, and it picks the careful one</h2>
+        <p>
+          Rebuilding a PDF from scratch is the easy way to write one. It is also
+          how a fillable government form comes back as a flat picture of itself,
+          and how tags, bookmarks and metadata quietly disappear. QuickPDF only
+          rebuilds when the page order actually changed.
+        </p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr><th scope="col">Strategy</th><th scope="col">When it runs</th><th scope="col">What survives</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">In place</th>
+                <td>Page order unchanged — the usual case</td>
+                <td>Live form fields, tags and accessibility structure, metadata, bookmarks</td>
+              </tr>
+              <tr>
+                <th scope="row">Rebuild</th>
+                <td>Pages reordered or deleted</td>
+                <td>Page content and your annotations; form values are baked in</td>
+              </tr>
+              <tr>
+                <th scope="row">Rasterize</th>
+                <td>Encrypted documents</td>
+                <td>Page images plus your annotations, as an unlocked copy</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="tight">The status bar names the strategy after every save, so you always know what happened to the file.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Markup</span></div>
+      <div class="col">
+        <h2>Everything you'd reach for, one keystroke away</h2>
+        <p>
+          Text, highlighter, pen, rectangles, ellipses, images and a signature you
+          draw yourself. Select and drag anything you've placed, erase it, or walk
+          back through the full undo history.
+        </p>
+        <figure>
+          <div class="shot"><img src="screenshots/02-annotations.png" alt="A contract page marked up with a yellow highlight, red review note, purple rectangle and a hand-drawn ink stroke." width="1484" height="875"></div>
+          <figcaption>Highlight, note, box and freehand ink on a scope-of-work page. <span style="font-family:var(--mono)">V</span> select · <span style="font-family:var(--mono)">T</span> text · <span style="font-family:var(--mono)">D</span> draw · <span style="font-family:var(--mono)">H</span> highlight.</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="forms">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Forms</span></div>
+      <div class="col">
+        <h2>Forms that are still forms afterwards</h2>
+        <p>
+          QuickPDF finds the fillable fields in a PDF and lays real inputs over
+          them — text boxes, checkboxes, dropdowns. Fill them in, save, and the
+          next person can still edit what you typed. Flattening is a checkbox you
+          tick, never something that happens to you.
+        </p>
+        <figure>
+          <div class="shot"><img src="screenshots/03-forms.png" alt="The Form tab with an acceptance page filled in: signatory name, job title, country dropdown and a ticked agreement checkbox." width="1484" height="875"></div>
+          <figcaption>Four fillable fields detected and filled. &ldquo;Flatten on save&rdquo; is off by default.</figcaption>
+        </figure>
+        <p class="tight">
+          Documents that can't survive an edit are flagged when you open them —
+          XFA forms, files carrying digital signatures, and encrypted PDFs each
+          get a plain-language warning rather than a silently broken save.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Pages</span></div>
+      <div class="col">
+        <h2>Rearrange the file, then make it yours</h2>
+        <p>
+          Rotate, delete and reorder pages, or merge several PDFs into one. The
+          whole interface has a dark mode, and it remembers which one you prefer.
+        </p>
+        <div class="two-up">
+          <figure>
+            <div class="shot"><img src="screenshots/05-organize.png" alt="The Organize tab showing rotate, move and delete page controls above the document." width="1484" height="875"></div>
+            <figcaption>Page tools in the Organize tab.</figcaption>
+          </figure>
+          <figure>
+            <div class="shot"><img src="screenshots/04-dark-mode.png" alt="The same editor in dark mode, with the document page still rendered on white paper." width="1484" height="875"></div>
+            <figcaption>Dark mode. Pages stay paper-white, where they belong.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="scans">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Scans</span></div>
+      <div class="col">
+        <h2>A scan is a picture of a document. Until it isn't.</h2>
+        <p>
+          Scanned files are pixels: nothing to select, search or export. QuickPDF
+          reads the pages and writes the words back as an invisible layer sitting
+          over the picture, so the page looks identical and becomes searchable,
+          copyable and exportable. Recognition runs on your machine &mdash; the
+          engine and its language data are installed with the app, not fetched.
+        </p>
+        <figure>
+          <div class="shot"><img src="screenshots/07-convert.png" alt="The Convert tab showing options to export to Word, RTF, plain text and images, alongside text recognition and compression." width="1484" height="875"></div>
+          <figcaption>Convert: Word, RTF, plain text, page images, OCR and compression.</figcaption>
+        </figure>
+        <p class="tight">
+          Export carries the text and headings into Word, RTF or plain text.
+          Columns, tables and page layout are not reproduced &mdash; that needs a
+          different class of tool, and we would rather say so than imply otherwise.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="protect">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Protect</span></div>
+      <div class="col">
+        <h2>Redaction that removes, signatures that prove</h2>
+        <p>
+          A black box over a name is not redaction: the text is still in the file
+          and anyone can pull it out. Applying a redaction re&#8209;renders the
+          affected pages so the words underneath are genuinely gone. Those pages
+          stop being selectable text, which is the honest cost of doing it safely.
+        </p>
+        <figure>
+          <div class="shot"><img src="screenshots/06-protect.png" alt="The Protect tab with sticky notes, redaction, password protection, digital signature, Bates numbering and header and footer controls." width="1484" height="875"></div>
+          <figcaption>Protect: redaction, password export, digital signatures, Bates numbering, headers and footers.</figcaption>
+        </figure>
+        <p class="tight">
+          Two kinds of signature, and the difference matters. The Sign tool places
+          a drawn image. A <b>digital signature</b> seals the file with your own
+          certificate, so a reader can show who signed it and whether a single byte
+          has changed since.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="features">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Features</span></div>
+      <div class="col">
+        <h2>The rest of it</h2>
+        <div class="features">
+          <div class="feature"><h3>Print</h3><p>Straight to your printer, with the system dialog you already know.</p></div>
+          <div class="feature"><h3>Create PDFs</h3><p>From a set of images, or as blank Letter and A4 pages.</p></div>
+          <div class="feature"><h3>Compress</h3><p>Two levels. On a scanned document the stronger one took 17.7 MB to 299 KB.</p></div>
+          <div class="feature"><h3>Merge, split, extract</h3><p>Combine files, split them apart, or pull out a range of pages.</p></div>
+          <div class="feature"><h3>Compare</h3><p>See what changed in the wording between two versions of a document.</p></div>
+          <div class="feature"><h3>Sticky notes</h3><p>Real PDF notes other readers can open, not a picture of a note.</p></div>
+          <div class="feature"><h3>Attachments</h3><p>Carry related files inside the document itself.</p></div>
+          <div class="feature"><h3>Password protection</h3><p>Export a copy that will not open without the password.</p></div>
+          <div class="feature"><h3>Accessible</h3><p>Landmarks, labels and visible keyboard focus throughout.</p></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Privacy</span></div>
+      <div class="col">
+        <h2>Your documents never leave the machine</h2>
+        <p>
+          There is no server, no sign-in and no upload step. The app makes no
+          network calls at all — the rendering and editing engines run locally, so
+          a contract you open stays between you and your hard drive. The browser
+          version works the same way, and keeps working with the network off.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="download">
+    <div class="wrap band-grid">
+      <div class="rail"><span class="label">Download</span></div>
+      <div class="col">
+        <h2>Pick your platform</h2>
+        <div class="platforms">
+          <div class="platform">
+            <h3>Windows</h3>
+            <p class="spec">Installer &middot; 97 MB<br>Windows 10 and 11, 64-bit</p>
+            <a class="btn primary" href="https://github.com/amanorsac/PDF-/releases">Download installer</a>
+          </div>
+          <div class="platform">
+            <h3>macOS</h3>
+            <p class="spec">Disk image<br>Apple Silicon and Intel</p>
+            <a class="btn" href="https://github.com/amanorsac/PDF-/actions">Download for Mac</a>
+          </div>
+          <div class="platform">
+            <h3>In your browser</h3>
+            <p class="spec">Nothing to install<br>Files never leave your device</p>
+            <a class="btn" href="./web/">Open the web version</a>
+          </div>
+          <div class="platform">
+            <h3>Chrome</h3>
+            <p class="spec">Extension &middot; runs in a tab<br>Chrome and Edge</p>
+            <a class="btn" href="https://github.com/amanorsac/PDF-">Add to Chrome</a>
+          </div>
+        </div>
+        <div class="notes">
+          <p><strong>Good to know.</strong> The current builds are unsigned, so Windows SmartScreen and macOS Gatekeeper will each ask you to confirm the first launch.</p>
+          <p>XFA forms — the dynamic kind used by some tax and immigration filings — can be filled and saved as a flattened copy, but their dynamic layer can't be preserved. Editing a digitally signed PDF invalidates the existing signature, as it does in any editor.</p>
+          <p>Text recognition is English only, and reads body text more reliably than very large display type. Word export recovers text and headings, not page layout. PDF/A conversion is not offered: conformance needs an embedded colour profile this build cannot ship, and a file that merely claimed PDF/A would fail validation.</p>
+          <p>The browser version does everything except text recognition, password protection and digital signing, which need the desktop app.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot-in">
+    <p>QuickPDF Editor v1.2.0</p>
+    <p>Built with pdf.js and pdf-lib</p>
+  </div>
+</footer>

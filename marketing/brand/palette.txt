@@ -1,0 +1,22 @@
+QuickPDF Editor — brand colours
+
+Ink indigo   #4B3FD1   primary accent, buttons, logo
+Highlighter  #FFD84D   single accent pop (from the app's highlighter tool)
+Ink          #16161D   body text
+Muted        #6B6C7B   secondary text
+Paper        #F7F7FB   page background
+Surface      #FFFFFF   cards, panels
+Hairline     #E4E4EC   rules and borders
+
+Dark theme
+Paper        #0F0F14
+Surface      #17171E
+Ink          #ECECF2
+Muted        #9A9BAA
+Hairline     #2A2A35
+Accent       #9D92FF   (lifted for dark grounds; use #16161D for text on it)
+
+Typefaces
+Display      Newsreader        (Google Fonts)
+Body         IBM Plex Sans     (Google Fonts)
+Labels/data  IBM Plex Mono     (Google Fonts)

@@ -18,10 +18,13 @@ const map = {
   '{{IMG_03}}': dataUri('03-forms.png'),
   '{{IMG_04}}': dataUri('04-dark-mode.png'),
   '{{IMG_05}}': dataUri('05-organize.png'),
+  '{{IMG_06}}': dataUri('06-protect.png'),
+  '{{IMG_07}}': dataUri('07-convert.png'),
   // Swap these for your own hosted installer URLs when you have them.
   '{{URL_WIN}}': `${REPO}/releases`,
   '{{URL_MAC}}': `${REPO}/actions`,
   '{{URL_EXT}}': REPO,
+  '{{URL_WEB}}': './web/',
   '{{VERSION}}': `v${version}`
 };
 for (const [k, v] of Object.entries(map)) html = html.split(k).join(v);
@@ -41,7 +44,10 @@ const files = {
   '{{IMG_03}}': 'screenshots/03-forms.png',
   '{{IMG_04}}': 'screenshots/04-dark-mode.png',
   '{{IMG_05}}': 'screenshots/05-organize.png',
+  '{{IMG_06}}': 'screenshots/06-protect.png',
+  '{{IMG_07}}': 'screenshots/07-convert.png',
   '{{URL_WIN}}': map['{{URL_WIN}}'],
+  '{{URL_WEB}}': map['{{URL_WEB}}'],
   '{{URL_MAC}}': map['{{URL_MAC}}'],
   '{{URL_EXT}}': map['{{URL_EXT}}'],
   '{{VERSION}}': map['{{VERSION}}']

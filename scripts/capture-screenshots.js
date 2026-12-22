@@ -132,6 +132,25 @@ app.whenReady().then(async () => {
   await wait(1400);
   await shot('05-organize');
 
+  // Protect tab, with an area marked for redaction
+  await js(`(() => {
+    const p = window.__quickpdf.state.pages[1];
+    p.annotations.push({ type: 'redact', x1: 64, y1: 596, x2: 420, y2: 624 });
+    document.querySelector('[data-tab="protect"]').click();
+    return 'ok';
+  })()`);
+  await repaint();
+  await js(`document.querySelectorAll('.page-container')[1]?.scrollIntoView({ block: 'center' }); true`);
+  await wait(1200);
+  await shot('06-protect');
+
+  // Convert tab
+  await js(`document.querySelector('[data-tab="convert"]').click(); true`);
+  await wait(900);
+  await js(`document.querySelectorAll('.page-container')[0]?.scrollIntoView({ block: 'start' }); true`);
+  await wait(1400);
+  await shot('07-convert');
+
   console.log('CAPTURE_DONE');
   app.quit();
 });
