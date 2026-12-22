@@ -238,16 +238,44 @@ async function loadFormFields() {
     for (const field of fields) {
       const name = field.getName();
       let type = null, value = '', options = null;
-      const { PDFTextField, PDFCheckBox, PDFDropdown } = window.PDFLib;
+      const { PDFTextField, PDFCheckBox, PDFDropdown, PDFRadioGroup, PDFOptionList } = window.PDFLib;
       if (field instanceof PDFTextField) { type = 'text'; try { value = field.getText() || ''; } catch {} }
       else if (field instanceof PDFCheckBox) { type = 'checkbox'; try { value = field.isChecked(); } catch { value = false; } }
       else if (field instanceof PDFDropdown) {
         type = 'dropdown';
         try { options = field.getOptions(); value = (field.getSelected() || [])[0] || ''; } catch {}
-      } else continue; // radio groups, buttons, signatures: skip in v1
+      } else if (field instanceof PDFRadioGroup) {
+        type = 'radio';
+        try { options = field.getOptions(); value = field.getSelected() || ''; } catch {}
+      } else if (field instanceof PDFOptionList) {
+        type = 'optionlist';
+        try { options = field.getOptions(); value = (field.getSelected() || [])[0] || ''; } catch {}
+      } else continue; // push buttons and signature fields have nothing to fill
 
       const widgets = field.acroField.getWidgets();
       if (!widgets.length) continue;
+
+      // A radio group has one widget per option, each on its own rectangle.
+      if (type === 'radio') {
+        const opts = options || [];
+        widgets.forEach((rw, n) => {
+          const r = rw.getRectangle();
+          let pageIdx = -1;
+          try {
+            const pRef = rw.P();
+            pageIdx = pageRefs.findIndex(ref => pRef && ref === pRef);
+          } catch { /* fall through */ }
+          if (pageIdx < 0) pageIdx = 0;
+          state.formFields.push({
+            name, type: 'radio', srcPageIndex: pageIdx,
+            value, initial: value, options: opts,
+            optionValue: opts[n] !== undefined ? opts[n] : String(n),
+            rect: { x: r.x, y: r.y, w: r.width, h: r.height }
+          });
+        });
+        continue;
+      }
+
       const w = widgets[0];
       const rect = w.getRectangle();
       let srcPageIndex = -1;
@@ -309,8 +337,23 @@ function renderFormLayers() {
         el.type = 'checkbox';
         el.checked = !!f.value;
         el.addEventListener('change', () => { f.value = el.checked; markDirty(); });
-      } else if (f.type === 'dropdown') {
+      } else if (f.type === 'radio') {
+        // One widget per option; they share a name so the browser groups them.
+        el = document.createElement('input');
+        el.type = 'radio';
+        el.name = `radio-${f.name}`;
+        el.checked = f.value === f.optionValue;
+        el.addEventListener('change', () => {
+          if (!el.checked) return;
+          // Every widget of this group holds the group's value.
+          state.formFields
+            .filter(x => x.type === 'radio' && x.name === f.name)
+            .forEach(x => { x.value = f.optionValue; });
+          markDirty();
+        });
+      } else if (f.type === 'dropdown' || f.type === 'optionlist') {
         el = document.createElement('select');
+        if (f.type === 'optionlist') el.size = Math.min(4, (f.options || []).length || 1);
         (f.options || []).forEach(opt => {
           const o = document.createElement('option');
           o.value = o.textContent = opt;
@@ -1362,11 +1405,17 @@ function applyFormValues(doc) {
   if (!state.formFields.some(f => f.value !== f.initial)) return false;
   try {
     const form = doc.getForm();
+    const done = new Set();
     for (const f of state.formFields) {
       try {
         if (f.type === 'text') form.getTextField(f.name).setText(f.value || '');
         else if (f.type === 'checkbox') { const cb = form.getCheckBox(f.name); f.value ? cb.check() : cb.uncheck(); }
         else if (f.type === 'dropdown' && f.value) form.getDropdown(f.name).select(f.value);
+        else if (f.type === 'optionlist' && f.value) form.getOptionList(f.name).select(f.value);
+        else if (f.type === 'radio' && f.value) {
+          // Several widgets share one group; selecting once is enough.
+          if (!done.has(f.name)) { form.getRadioGroup(f.name).select(f.value); done.add(f.name); }
+        }
       } catch (e) { console.warn(`Field ${f.name}:`, e.message); }
     }
     form.updateFieldAppearances();
@@ -1932,6 +1981,202 @@ function applyCropToPage(page, entry) {
   const width = box.width - l - r;
   const height = box.height - b - t;
   if (width > 1 && height > 1) page.setCropBox(x, y, width, height);
+}
+
+// ---------------- Compress ----------------
+
+// Two levers are available without a full PDF optimiser: object streams, which
+// pack the document's structure, and re-encoding pages as JPEG, which is where
+// the real savings are for scans and image-heavy files.
+async function compressDocument() {
+  if (!state.pages.length) return;
+  const answer = await askRange({
+    title: 'Compress',
+    note: 'Choose a level: "light" repacks the file structure and keeps text selectable. ' +
+          '"strong" re-renders pages as JPEG images, which is much smaller but loses selectable text.',
+    value: 'light',
+    placeholder: 'light',
+    okLabel: 'Compress'
+  });
+  if (answer === null) return;
+  const strong = /strong|hard|max/i.test(answer);
+
+  setStatus('Compressing\u2026');
+  try {
+    const before = state.originalBytes.byteLength;
+    let bytes;
+
+    if (!strong) {
+      const doc = await PDFDocument.load(state.originalBytes, {
+        ignoreEncryption: true,
+        ...(state.password ? { password: state.password } : {})
+      });
+      stampMetadata(doc);
+      bytes = await doc.save({ useObjectStreams: true });
+    } else {
+      const out = await PDFDocument.create();
+      const task = pdfjsLib.getDocument({
+        data: state.originalBytes.slice(0),
+        ...(state.password ? { password: state.password } : {})
+      });
+      const jsDoc = await task.promise;
+      try {
+        for (let i = 0; i < state.pages.length; i++) {
+          const entry = state.pages[i];
+          const page = await jsDoc.getPage(entry.srcIndex + 1);
+          const rotation = (page.rotate + entry.extraRotation) % 360;
+          const natural = page.getViewport({ scale: 1, rotation });
+          // Never enlarge. A page sized to its own image gains nothing from a
+          // higher scale, and re-encoding it bigger makes the file grow.
+          let scale = Math.min(110 / 72, 1600 / natural.width);
+          if (natural.width > 1000) scale = Math.min(scale, 1);
+          const viewport = page.getViewport({ scale, rotation });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.floor(viewport.width);
+          canvas.height = Math.floor(viewport.height);
+          await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+          const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.62));
+          const img = await out.embedJpg(await blob.arrayBuffer());
+          const p = out.addPage([natural.width, natural.height]);
+          p.drawImage(img, { x: 0, y: 0, width: natural.width, height: natural.height });
+        }
+      } finally {
+        await jsDoc.destroy();
+      }
+      stampMetadata(out);
+      bytes = await out.save({ useObjectStreams: true });
+    }
+
+    const after = bytes.byteLength;
+    const pct = Math.round((1 - after / before) * 100);
+    const kb = (n) => `${Math.round(n / 1024)} KB`;
+
+    // Writing a file the same size as the original just wastes the user's time.
+    if (after >= before * 0.99) {
+      setStatus(`No worthwhile saving — ${kb(before)} in, ${kb(after)} out, so nothing was written.` +
+        (strong ? '' : ' Most of this file is image data; try "strong".'));
+      return;
+    }
+    const base = (basename(state.filePath) || 'document.pdf').replace(/\.pdf$/i, '');
+    const saved = await window.api.savePdfAs(`${base}-compressed.pdf`, bytes);
+    setStatus(saved
+      ? `Compressed ${kb(before)} to ${kb(after)} (${pct}% smaller)${strong ? ' — pages are now images' : ''}`
+      : '');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Compression failed: ${err.message}`);
+  }
+}
+
+// ---------------- Find and replace ----------------
+
+// Replacement reuses the text editor: each hit becomes a replaced run, which is
+// the only dependable way to put new characters on a page whose fonts are subset.
+async function findAndReplace() {
+  if (!state.pages.length) return;
+  const answer = await askRange({
+    title: 'Find and replace',
+    note: 'Enter the text to find and its replacement, separated by "=>". Matching is case-sensitive.',
+    value: '',
+    placeholder: 'old text => new text',
+    okLabel: 'Replace all'
+  });
+  if (answer === null) return;
+
+  const [findRaw, replaceRaw] = answer.split('=>');
+  const find = (findRaw || '').trim();
+  const replacement = (replaceRaw === undefined ? '' : replaceRaw).trim();
+  if (!find) { setStatus('Find and replace: give the text to find'); return; }
+
+  let hits = 0;
+  for (let i = 0; i < state.pages.length; i++) {
+    const view = pageViews[i];
+    if (!view || !view.textLines) continue;
+    for (const line of view.textLines) {
+      if (!line.text.includes(find)) continue;
+      const colours = sampleLineColours(i, line);
+      state.pages[i].annotations.push({
+        type: 'textedit',
+        x: line.x, y: line.y, w: line.w, h: line.h,
+        size: line.size,
+        text: line.text.split(find).join(replacement),
+        original: line.text,
+        color: colours.fg,
+        bg: colours.bg,
+        family: line.family,
+        bold: line.bold
+      });
+      state.undoStack.push({
+        action: 'add', pageIdx: i, annoIdx: state.pages[i].annotations.length - 1
+      });
+      hits++;
+    }
+  }
+
+  if (!hits) { setStatus(`“${find}” not found`); return; }
+  markDirty();
+  updateToolbar();
+  redrawAllAnnotations();
+  setStatus(`Replaced ${hits} line${hits === 1 ? '' : 's'} — originals stay in the file until applied permanently`);
+}
+
+// ---------------- Attachments ----------------
+
+async function attachFiles() {
+  if (!state.pages.length) return;
+  const files = await window.api.openAnyFiles();
+  if (!files || !files.length) return;
+
+  setStatus(`Attaching ${files.length} file${files.length === 1 ? '' : 's'}\u2026`);
+  try {
+    const doc = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    for (const f of files) {
+      await doc.attach(f.bytes, f.name, {
+        mimeType: f.mime || 'application/octet-stream',
+        description: `Attached with QuickPDF Editor`,
+        creationDate: new Date(),
+        modificationDate: new Date()
+      });
+    }
+    const bytes = await doc.save();
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await loadPdf(state.filePath, buf);
+    markDirty();
+    setStatus(`Attached ${files.length} file${files.length === 1 ? '' : 's'} \u2014 unsaved`);
+  } catch (err) {
+    console.error(err);
+    setStatus(`Could not attach: ${err.message}`);
+  }
+}
+
+async function listAttachments() {
+  if (!state.pages.length) return;
+  try {
+    const { PDFName, PDFDict } = window.PDFLib;
+    const doc = await PDFDocument.load(state.originalBytes, {
+      ignoreEncryption: true,
+      ...(state.password ? { password: state.password } : {})
+    });
+    const names = doc.catalog.lookup(PDFName.of('Names'));
+    const embedded = names instanceof PDFDict ? names.lookup(PDFName.of('EmbeddedFiles')) : null;
+    const arr = embedded instanceof PDFDict ? embedded.lookup(PDFName.of('Names')) : null;
+    const found = [];
+    if (arr && typeof arr.size === 'function') {
+      for (let i = 0; i < arr.size(); i += 2) {
+        const n = arr.lookup(i);
+        if (n && typeof n.decodeText === 'function') found.push(n.decodeText());
+        else if (n && typeof n.asString === 'function') found.push(n.asString());
+      }
+    }
+    setStatus(found.length
+      ? `${found.length} attachment${found.length === 1 ? '' : 's'}: ${found.join(', ')}`
+      : 'This document has no attachments');
+  } catch (err) {
+    setStatus(`Could not read attachments: ${err.message}`);
+  }
 }
 
 // ---------------- Document operations ----------------
@@ -2947,7 +3192,8 @@ function updateToolbar() {
    'btn-split', 'btn-insert-pdf', 'btn-export-images',
    'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
    'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext',
-   'btn-print', 'btn-crop', 'btn-crop-clear']
+   'btn-print', 'btn-crop', 'btn-crop-clear', 'btn-compress', 'btn-find-replace',
+   'btn-attach', 'btn-list-attachments']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
@@ -3075,6 +3321,10 @@ function wireUp() {
   $('btn-new-blank').addEventListener('click', newBlankDocument);
   $('btn-crop').addEventListener('click', cropPages);
   $('btn-crop-clear').addEventListener('click', clearCrop);
+  $('btn-compress').addEventListener('click', compressDocument);
+  $('btn-find-replace').addEventListener('click', findAndReplace);
+  $('btn-attach').addEventListener('click', attachFiles);
+  $('btn-list-attachments').addEventListener('click', listAttachments);
   $('btn-extract').addEventListener('click', extractPages);
   $('btn-split').addEventListener('click', splitIntoFiles);
   $('btn-insert-pdf').addEventListener('click', insertPagesFromFile);
@@ -3183,6 +3433,7 @@ function enableTestHooks() {
     searchStateRef: () => searchState,
     pdfjsRef: () => pdfjsLib,
     printDocument, newFromImages, newBlankDocument, cropPages, clearCrop,
+    compressDocument, findAndReplace, attachFiles, listAttachments,
     extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
     applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
     beginTextEdit, applyTextEditsPermanently, hasTextEdits, groupTextLines,

@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('api', {
   statFile: (filePath) => ipcRenderer.invoke('file:stat', filePath),
   chooseFolder: () => ipcRenderer.invoke('dialog:chooseFolder'),
   printPdf: (bytes) => ipcRenderer.invoke('print:pdf', { bytes }),
+  openAnyFiles: () => ipcRenderer.invoke('dialog:openAnyFiles'),
   openImages: () => ipcRenderer.invoke('dialog:openImages'),
   savePdfProtected: (suggestedName, bytes, password) =>
     ipcRenderer.invoke('dialog:savePdfProtected', { suggestedName, bytes, password }),

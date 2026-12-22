@@ -216,6 +216,19 @@ ipcMain.handle('print:pdf', async (_evt, { bytes }) => {
   }
 });
 
+ipcMain.handle('dialog:openAnyFiles', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose files to attach',
+    properties: ['openFile', 'multiSelections']
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return result.filePaths.map((filePath) => ({
+    filePath,
+    name: path.basename(filePath),
+    bytes: new Uint8Array(fs.readFileSync(filePath))
+  }));
+});
+
 ipcMain.handle('dialog:openImages', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Choose images',
