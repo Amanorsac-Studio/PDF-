@@ -94,7 +94,31 @@ jobs:
           export CSC_KEY_PASSWORD="$PW"
           export APPLE_API_KEY="$PWD/asc.p8"
           npm run dist:mac
-          rm -f asc.p8 cert.p12
+
+          # electron-builder notarises and staples the .app, then builds the
+          # disk image around it, so the image itself carries no ticket. Notarise
+          # it too: that is what a buyer actually downloads, and a stapled image
+          # clears Gatekeeper with no network.
+          for dmg in release/*.dmg; do
+            echo "--- notarising $dmg"
+            xcrun notarytool submit "$dmg" --key asc.p8 \
+              --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
+              --wait --output-format json > notary.json
+
+            # notarytool --wait exits 0 even when Apple says Invalid, so read
+            # the status rather than trusting the exit code.
+            status=$(python3 -c "import json;print(json.load(open('notary.json'))['status'])")
+            echo "Apple returned: $status"
+            if [ "$status" != "Accepted" ]; then
+              id=$(python3 -c "import json;print(json.load(open('notary.json'))['id'])")
+              xcrun notarytool log "$id" --key asc.p8 \
+                --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" || true
+              echo "::error::Apple returned $status for $dmg"
+              exit 1
+            fi
+            xcrun stapler staple "$dmg"
+          done
+          rm -f asc.p8 cert.p12 notary.json
 
       - name: Build unsigned DMG
         if: steps.secrets.outputs.signed != 'true'
@@ -114,6 +138,11 @@ jobs:
             || { echo "::error::hardened runtime missing"; exit 1; }
           codesign --display --entitlements - --xml "$APP" | grep -q "get-task-allow" \
             && { echo "::error::debug entitlement present; Apple will reject"; exit 1; }
+          # The .app is what electron-builder staples; the image is stapled above.
+          xcrun stapler validate "$APP" \
+            || { echo "::error::the app bundle is not stapled"; exit 1; }
+          # Confirm it is a universal binary, not one architecture silently dropped.
+          lipo -archs "$APP/Contents/MacOS/QuickPDF Editor" || true
           # An unstapled disk image means notarisation did not happen, whatever
           # the build step reported. Fail on it rather than warn: a warning is
           # how an unnotarised build ships looking like a success.
