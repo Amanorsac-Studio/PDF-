@@ -1,31 +1,109 @@
 name: Build macOS
 
+# macOS runners bill at ~10x. Gate on tags and manual dispatch so a stray push
+# does not start one, and collapse duplicates into a single run.
 on:
   workflow_dispatch:
   push:
     tags: ['v*']
 
+concurrency:
+  group: build-mac-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-mac:
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      - name: Build DMG
-        run: npm run dist:mac
+
+      # An org secret scoped to "Private repositories" resolves to an empty
+      # string on a public repo, and signing then skips without saying so.
+      # Fail loudly instead, and report what is missing.
+      - name: Check signing secrets
+        id: secrets
         env:
-          # No signing certificate on CI; build unsigned rather than fail.
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=""
+          for name in MAC_CERT_P12 MAC_CERT_PASSWORD ASC_KEY_P8 ASC_KEY_ID ASC_ISSUER_ID APPLE_TEAM_ID; do
+            eval "value=\${$name}"
+            if [ -z "$value" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::Unsigned build. Missing or empty secrets:$missing"
+            echo "::warning::If these exist, check the org secret visibility is 'All repositories' — 'Private repositories' hides them from a public repo."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - run: npm ci
+
+      - name: Build signed and notarised DMG
+        if: steps.secrets.outputs.signed == 'true'
+        env:
+          # electron-builder reads the certificate from CSC_LINK as base64.
+          CSC_LINK: ${{ secrets.MAC_CERT_P12 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -eo pipefail
+          # The key may be stored base64-encoded or as raw PEM text.
+          if printf '%s' "$ASC_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s' "$ASC_KEY_P8" > asc.p8
+          else
+            printf '%s' "$ASC_KEY_P8" | tr -d '[:space:]' | base64 --decode > asc.p8
+          fi
+          export APPLE_API_KEY="$PWD/asc.p8"
+          npm run dist:mac -- --publish never
+          rm -f asc.p8
+
+      - name: Build unsigned DMG
+        if: steps.secrets.outputs.signed != 'true'
+        env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run dist:mac -- --publish never
+
+      # Verify what Apple and a buyer's Mac would see, rather than trusting
+      # that the build step printed no errors.
+      - name: Verify signature and notarisation
+        if: steps.secrets.outputs.signed == 'true'
+        run: |
+          APP=$(find release -maxdepth 3 -name "*.app" | head -1)
+          echo "Verifying $APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --display --verbose=2 "$APP" 2>&1 | grep -q "flags=.*runtime" \
+            || { echo "::error::hardened runtime missing"; exit 1; }
+          codesign --display --entitlements - --xml "$APP" | grep -q "get-task-allow" \
+            && { echo "::error::debug entitlement present; Apple will reject"; exit 1; }
+          for dmg in release/*.dmg; do
+            echo "--- $dmg"
+            xcrun stapler validate "$dmg" || echo "::warning::$dmg is not stapled"
+            spctl --assess -vv --type open --context context:primary-signature "$dmg" || true
+          done
+
       - name: List build output
         if: always()
         run: ls -lh release/ || true
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: QuickPDF-macOS
+          name: QuickPDFEditor-macOS
           path: release/*.dmg
           if-no-files-found: warn

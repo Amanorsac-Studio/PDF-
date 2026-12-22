@@ -45,12 +45,14 @@
             "x64"
           ]
         }
-      ]
+      ],
+      "artifactName": "QuickPDFEditor-${version}-Windows.${ext}"
     },
     "nsis": {
       "oneClick": true,
       "perMachine": false,
-      "deleteAppDataOnUninstall": true
+      "deleteAppDataOnUninstall": true,
+      "uninstallDisplayName": "QuickPDF Editor"
     },
     "mac": {
       "target": [
@@ -62,9 +64,23 @@
           ]
         }
       ],
+      "artifactName": "QuickPDFEditor-${version}-macOS.${ext}",
       "category": "public.app-category.productivity",
-      "identity": null
-    }
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
+    },
+    "dmg": {
+      "artifactName": "QuickPDFEditor-${version}-macOS.${ext}"
+    },
+    "extraResources": [
+      {
+        "from": "build/README.txt",
+        "to": "README.txt"
+      }
+    ],
+    "publish": null
   },
   "private": true
 }
