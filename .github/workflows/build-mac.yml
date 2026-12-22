@@ -13,7 +13,9 @@ concurrency:
 
 jobs:
   build-mac:
-    runs-on: macos-latest
+    # macos-latest has moved to macOS 26, whose keychain electron-builder 25 cannot
+    # unlock ("SecKeychainUnlock ... not correct"). Pin to the last image it supports.
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

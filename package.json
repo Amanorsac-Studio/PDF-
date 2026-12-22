@@ -46,7 +46,8 @@
           ]
         }
       ],
-      "artifactName": "QuickPDFEditor-${version}-Windows.${ext}"
+      "artifactName": "QuickPDFEditor-${version}-Windows.${ext}",
+      "icon": "build/icon.png"
     },
     "nsis": {
       "oneClick": true,
@@ -69,7 +70,8 @@
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",
-      "entitlementsInherit": "build/entitlements.mac.plist"
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "icon": "build/icon.png"
     },
     "dmg": {
       "artifactName": "QuickPDFEditor-${version}-macOS.${ext}"
@@ -80,7 +82,8 @@
         "to": "README.txt"
       }
     ],
-    "publish": null
+    "publish": null,
+    "icon": "build/icon.png"
   },
   "private": true
 }
