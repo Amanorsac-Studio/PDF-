@@ -54,30 +54,51 @@ jobs:
       - name: Build signed and notarised DMG
         if: steps.secrets.outputs.signed == 'true'
         env:
-          # electron-builder reads the certificate from CSC_LINK as base64.
-          CSC_LINK: ${{ secrets.MAC_CERT_P12 }}
-          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
           APPLE_API_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
           set -eo pipefail
+
+          # Pasting into the secrets form carries a trailing newline, and the
+          # keychain then rejects the passphrase. Trim before using either value.
+          PW=$(printf '%s' "$MAC_CERT_PASSWORD" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          printf '%s' "$MAC_CERT_P12" | tr -d '[:space:]' | base64 --decode > cert.p12
+
+          # macOS only accepts a SHA-1 integrity MAC. If this reports sha256 the
+          # .p12 needs rebuilding with -macalg sha1; say so rather than failing
+          # later with a message about the password.
+          echo "--- certificate check ---"
+          openssl pkcs12 -legacy -in cert.p12 -passin "pass:$PW" -info -nokeys 2>&1 >/dev/null \
+            | grep -i "MAC" || echo "could not read the MAC line"
+          if openssl pkcs12 -legacy -in cert.p12 -passin "pass:$PW" -info -nokeys 2>&1 >/dev/null \
+               | grep -qi "MAC: sha256"; then
+            echo "::error::The .p12 carries a SHA-256 MAC. macOS needs SHA-1 — rebuild it with -macalg sha1 (signing standard §2)."
+            exit 1
+          fi
+
           # The key may be stored base64-encoded or as raw PEM text.
           if printf '%s' "$ASC_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
             printf '%s' "$ASC_KEY_P8" > asc.p8
           else
             printf '%s' "$ASC_KEY_P8" | tr -d '[:space:]' | base64 --decode > asc.p8
           fi
+
+          # A file path sidesteps whitespace in the base64 entirely.
+          export CSC_LINK="$PWD/cert.p12"
+          export CSC_KEY_PASSWORD="$PW"
           export APPLE_API_KEY="$PWD/asc.p8"
-          npm run dist:mac -- --publish never
-          rm -f asc.p8
+          npm run dist:mac
+          rm -f asc.p8 cert.p12
 
       - name: Build unsigned DMG
         if: steps.secrets.outputs.signed != 'true'
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
-        run: npm run dist:mac -- --publish never
+        run: npm run dist:mac
 
       # Verify what Apple and a buyer's Mac would see, rather than trusting
       # that the build step printed no errors.
