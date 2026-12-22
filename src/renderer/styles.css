@@ -412,3 +412,10 @@ select:focus-visible,
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* Compare report */
+.compare-report {
+  font-family: "Consolas", "SFMono-Regular", monospace;
+  font-size: 11px; line-height: 1.5; white-space: pre-wrap;
+  word-break: break-word; color: var(--text); margin: 0;
+}

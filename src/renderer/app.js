@@ -42,7 +42,8 @@ const state = {
   redoStack: [],
   dirty: false,
   panel: 'recent',
-  outline: []
+  outline: [],
+  compareReport: null
 };
 
 const pageViews = []; // { container, pdfCanvas, annoCanvas, formLayer, viewport, page }
@@ -683,7 +684,7 @@ function switchPanel(name) {
     b.setAttribute('aria-current', on ? 'true' : 'false');
   });
   $('panel-title').textContent =
-    { pages: 'Pages', recent: 'Recent', starred: 'Starred', outline: 'Outline' }[name] || name;
+    { pages: 'Pages', recent: 'Recent', starred: 'Starred', outline: 'Outline', compare: 'Compare' }[name] || name;
   $('side-panel').classList.remove('hidden');
   renderPanel();
 }
@@ -691,6 +692,15 @@ function switchPanel(name) {
 function renderPanel() {
   const content = $('panel-content');
   content.innerHTML = '';
+
+  if (state.panel === 'compare') {
+    const pre = document.createElement('pre');
+    pre.className = 'compare-report';
+    pre.textContent = state.compareReport
+      || 'Run “Compare with…” from the Tools tab to see differences here.';
+    content.appendChild(pre);
+    return;
+  }
 
   if (state.panel === 'outline') {
     if (!state.pages.length) {
@@ -872,7 +882,7 @@ function annoBBoxView(view, a) {
     corners = [map(a.x, a.y), map(a.x + w, a.y + a.size)];
   } else if (a.type === 'rect' || a.type === 'ellipse') {
     corners = [map(a.x1, a.y1), map(a.x2, a.y2)];
-  } else if (a.type === 'image' || a.type === 'textedit') {
+  } else if (a.type === 'image' || a.type === 'textedit' || a.type === 'note') {
     corners = [map(a.x, a.y), map(a.x + a.w, a.y + a.h)];
   } else {
     corners = a.points.map(p => map(p.x, p.y));
@@ -924,6 +934,24 @@ function drawAnnotations(pageIdx, temp = null) {
       ctx.font = `${css.weight} ${a.size * state.zoom}px ${css.stack}`;
       const base = toView({ x: a.x, y: a.y });
       ctx.fillText(a.text, base.x, base.y);
+    } else if (a.type === 'note') {
+      const b = annoBBoxView(view, a);
+      const s = Math.max(16, b.w);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = a.color || '#ffd43b';
+      ctx.strokeStyle = '#8a6d00';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(b.x, b.y, s, s, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#4a3a00';
+      ctx.font = `bold ${s * 0.68}px Helvetica, Arial, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('!', b.x + s / 2, b.y + s / 2 + 1);
+      ctx.textAlign = 'start';
+      ctx.textBaseline = 'alphabetic';
     } else if (a.type === 'redact') {
       const b = annoBBoxView(view, a);
       ctx.globalAlpha = 1;
@@ -1121,7 +1149,7 @@ function attachPageEvents(pageIdx) {
       const dy = p.y - dragging.startPdf.y;
       const anno = state.pages[pageIdx].annotations[state.selected.annoIdx];
       const o = dragging.orig;
-      if (anno.type === 'text' || anno.type === 'image' || anno.type === 'textedit') {
+      if (anno.type === 'text' || anno.type === 'image' || anno.type === 'textedit' || anno.type === 'note') {
         anno.x = o.x + dx; anno.y = o.y + dy;
       } else if (anno.type === 'rect' || anno.type === 'ellipse') {
         anno.x1 = o.x1 + dx; anno.y1 = o.y1 + dy;
@@ -1156,6 +1184,7 @@ function attachPageEvents(pageIdx) {
   });
 
   canvas.addEventListener('click', (evt) => {
+    if (state.tool === 'note') { addStickyNote(pageIdx, toPdfPoint(evt)); return; }
     if (state.tool === 'edittext') { beginTextEdit(pageIdx, toPdfPoint(evt)); return; }
     if (state.tool !== 'text') return;
     const rect = canvas.getBoundingClientRect();
@@ -1176,7 +1205,7 @@ function hitTest(pageIdx, pdfPt) {
       const minX = Math.min(a.x1, a.x2) - tolerance, maxX = Math.max(a.x1, a.x2) + tolerance;
       const minY = Math.min(a.y1, a.y2) - tolerance, maxY = Math.max(a.y1, a.y2) + tolerance;
       if (pdfPt.x >= minX && pdfPt.x <= maxX && pdfPt.y >= minY && pdfPt.y <= maxY) return i;
-    } else if (a.type === 'image' || a.type === 'textedit') {
+    } else if (a.type === 'image' || a.type === 'textedit' || a.type === 'note') {
       if (pdfPt.x >= a.x && pdfPt.x <= a.x + a.w && pdfPt.y >= a.y && pdfPt.y <= a.y + a.h) return i;
     } else {
       const tol = tolerance + a.width / 2;
@@ -1462,6 +1491,8 @@ async function drawAnnotationsOnPage(doc, page, entry, font, pageIdx = 0) {
           color: rgb(c.r / 255, c.g / 255, c.b / 255)
         });
       } catch (e) { console.warn('Text edit draw failed:', e.message); }
+    } else if (a.type === 'note') {
+      // Written as a real PDF annotation by attachNoteAnnotations, not drawn.
     } else if (a.type === 'redact') {
       // Cosmetic only on this path: the text underneath is still in the file.
       // Apply Redactions is what actually removes it.
@@ -1533,6 +1564,7 @@ async function buildInPlace() {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
     applyCropToPage(page, entry);
+    attachNoteAnnotations(doc, page, entry);
     await drawAnnotationsOnPage(doc, page, entry, font, i);
   }
 
@@ -1616,6 +1648,7 @@ async function buildRebuilt() {
       page.setRotation(degrees(((page.getRotation().angle || 0) + entry.extraRotation) % 360));
     }
     applyCropToPage(page, entry);
+    attachNoteAnnotations(outDoc, page, entry);
     await drawAnnotationsOnPage(outDoc, page, entry, font, i);
   }
   stampMetadata(outDoc);
@@ -2360,6 +2393,155 @@ async function runOcr() {
   } catch (err) {
     console.error(err);
     setStatus(`Text recognition failed: ${err.message}`);
+  }
+}
+
+// ---------------- Sticky notes ----------------
+//
+// Written as real PDF Text annotations rather than drawn marks, so other
+// readers show them as notes you can open, not as a picture of a note.
+
+function addStickyNote(pageIdx, pdfPt) {
+  const text = prompt('Note:', '');
+  if (text === null || !text.trim()) return;
+  state.pages[pageIdx].annotations.push({
+    type: 'note',
+    x: pdfPt.x, y: pdfPt.y,
+    w: 20, h: 20,
+    text: text.trim(),
+    color: state.color,
+    author: 'QuickPDF'
+  });
+  state.undoStack.push({
+    action: 'add', pageIdx, annoIdx: state.pages[pageIdx].annotations.length - 1
+  });
+  markDirty();
+  updateToolbar();
+  drawAnnotations(pageIdx);
+  setStatus('Note added — hover it to read, drag to move');
+}
+
+// Builds the annotation dictionary pdf-lib does not wrap for us.
+function attachNoteAnnotations(doc, page, entry) {
+  const notes = entry.annotations.filter(a => a.type === 'note');
+  if (!notes.length) return;
+  const { PDFName, PDFString, PDFArray, PDFNumber } = window.PDFLib;
+
+  const existing = page.node.Annots();
+  const annots = existing || PDFArray.withContext(doc.context);
+
+  for (const n of notes) {
+    const c = hexToRgb(n.color || '#ffd43b');
+    const colour = PDFArray.withContext(doc.context);
+    [c.r / 255, c.g / 255, c.b / 255].forEach(v => colour.push(PDFNumber.of(v)));
+
+    const rect = PDFArray.withContext(doc.context);
+    [n.x, n.y, n.x + n.w, n.y + n.h].forEach(v => rect.push(PDFNumber.of(v)));
+
+    const dict = doc.context.obj({
+      Type: PDFName.of('Annot'),
+      Subtype: PDFName.of('Text'),
+      Name: PDFName.of('Comment'),
+      Rect: rect,
+      Contents: PDFString.of(sanitize(n.text)),
+      T: PDFString.of(n.author || 'QuickPDF'),
+      C: colour,
+      F: PDFNumber.of(4)          // print the note marker
+    });
+    annots.push(doc.context.register(dict));
+  }
+
+  if (!existing) page.node.set(PDFName.of('Annots'), annots);
+}
+
+// ---------------- Compare two documents ----------------
+
+// A word-level comparison of the extracted text. It answers "what changed in the
+// wording", not "what moved on the page" — layout differences are not reported.
+function diffWords(a, b) {
+  const A = a.split(/\s+/).filter(Boolean);
+  const B = b.split(/\s+/).filter(Boolean);
+  // Longest common subsequence over words, which keeps the report readable.
+  const n = A.length, m = B.length;
+  const max = 4000;
+  if (n > max || m > max) {
+    return { truncated: true, added: Math.abs(m - n), removed: 0, samples: [] };
+  }
+  const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const added = [], removed = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) removed.push(A[i++]);
+    else added.push(B[j++]);
+  }
+  while (i < n) removed.push(A[i++]);
+  while (j < m) added.push(B[j++]);
+  return { truncated: false, added, removed };
+}
+
+async function compareWithFile() {
+  if (!state.pages.length) return;
+  const picked = await window.api.openMultiplePdfs();
+  if (!picked || !picked.length) return;
+  const other = picked[0];
+
+  setStatus(`Comparing with ${basename(other.filePath)}\u2026`);
+  try {
+    const readAll = async (data, password) => {
+      const task = pdfjsLib.getDocument({ data: data.slice(0), ...(password ? { password } : {}) });
+      const doc = await task.promise;
+      const pages = [];
+      try {
+        for (let i = 1; i <= doc.numPages; i++) {
+          const c = await (await doc.getPage(i)).getTextContent();
+          pages.push(c.items.map(x => x.str).join(' ').replace(/\s+/g, ' ').trim());
+        }
+      } finally { await doc.destroy(); }
+      return pages;
+    };
+
+    const mine = await readAll(state.originalBytes, state.password);
+    const theirs = await readAll(other.data);
+
+    const lines = [];
+    lines.push(`Comparing ${basename(state.filePath) || 'current document'} with ${basename(other.filePath)}`);
+    lines.push(`${mine.length} pages vs ${theirs.length} pages`);
+    lines.push('');
+
+    const count = Math.max(mine.length, theirs.length);
+    let changed = 0;
+    for (let i = 0; i < count; i++) {
+      const a = mine[i] ?? '';
+      const b = theirs[i] ?? '';
+      if (a === b) continue;
+      changed++;
+      if (!a) { lines.push(`Page ${i + 1}: only in the other document`); continue; }
+      if (!b) { lines.push(`Page ${i + 1}: only in this document`); continue; }
+      const d = diffWords(a, b);
+      if (d.truncated) { lines.push(`Page ${i + 1}: differs (too long to diff word by word)`); continue; }
+      lines.push(`Page ${i + 1}: ${d.removed.length} removed, ${d.added.length} added`);
+      if (d.removed.length) lines.push(`    removed: ${d.removed.slice(0, 18).join(' ')}${d.removed.length > 18 ? ' …' : ''}`);
+      if (d.added.length) lines.push(`    added:   ${d.added.slice(0, 18).join(' ')}${d.added.length > 18 ? ' …' : ''}`);
+    }
+
+    if (!changed) lines.push('The extracted text is identical on every page.');
+    lines.push('');
+    lines.push('Text only — layout, images and formatting are not compared.');
+
+    state.compareReport = lines.join('\n');
+    switchPanel('compare');
+    setStatus(changed
+      ? `${changed} page${changed === 1 ? ' differs' : 's differ'} — see the Compare panel`
+      : 'No text differences found');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Compare failed: ${err.message}`);
   }
 }
 
@@ -3377,7 +3559,7 @@ function updateToolbar() {
    'btn-to-word', 'btn-to-rtf', 'btn-to-txt', 'btn-to-images',
    'tool-redact', 'btn-protect', 'btn-bates', 'btn-header', 'btn-footer', 'tool-edittext',
    'btn-print', 'btn-crop', 'btn-crop-clear', 'btn-compress', 'btn-find-replace',
-   'btn-attach', 'btn-list-attachments', 'btn-ocr']
+   'btn-attach', 'btn-list-attachments', 'btn-ocr', 'tool-note', 'btn-compare']
     .forEach(id => { const el = $(id); if (el) el.disabled = !has; });
   $('btn-save').disabled = !has || !state.filePath;
   $('btn-watermark-remove').disabled = !state.watermark;
@@ -3518,6 +3700,8 @@ function wireUp() {
   $('btn-to-rtf').addEventListener('click', () => exportAsText('rtf'));
   $('btn-to-txt').addEventListener('click', () => exportAsText('txt'));
   $('btn-to-images').addEventListener('click', exportPagesAsImages);
+  $('tool-note').addEventListener('click', () => setTool('note'));
+  $('btn-compare').addEventListener('click', compareWithFile);
   $('tool-redact').addEventListener('click', () => setTool('redact'));
   $('tool-edittext').addEventListener('click', () => setTool('edittext'));
   $('btn-apply-textedits').addEventListener('click', applyTextEditsPermanently);
@@ -3619,6 +3803,7 @@ function enableTestHooks() {
     pdfjsRef: () => pdfjsLib,
     printDocument, newFromImages, newBlankDocument, cropPages, clearCrop,
     compressDocument, findAndReplace, attachFiles, listAttachments, runOcr, pagesNeedingOcr,
+    addStickyNote, compareWithFile, diffWords,
     extractTextBlocks, exportAsText, configureBates, configureHeaderFooter,
     applyRedactionsAndSave, saveProtectedCopy, hasRedactions, stampsForPage, batesLabel,
     beginTextEdit, applyTextEditsPermanently, hasTextEdits, groupTextLines,
