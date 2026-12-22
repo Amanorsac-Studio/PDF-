@@ -89,9 +89,34 @@ jobs:
             printf '%s' "$ASC_KEY_P8" | tr -d '[:space:]' | base64 --decode > asc.p8
           fi
 
-          # A file path sidesteps whitespace in the base64 entirely.
-          export CSC_LINK="$PWD/cert.p12"
-          export CSC_KEY_PASSWORD="$PW"
+          # Build our own keychain rather than letting electron-builder make a
+          # throwaway one: its version cannot unlock a keychain on newer macOS,
+          # and the Developer ID has to stay reachable afterwards to sign the
+          # disk image. Note codesign: in the partition list, which
+          # electron-builder's own call omits.
+          KEYCHAIN="$RUNNER_TEMP/build.keychain"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -t 3600 -u "$KEYCHAIN"
+          security import cert.p12 -k "$KEYCHAIN" -P "$PW" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | grep "Developer ID Application" | head -1 | awk '{print $2}')
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No Developer ID Application identity in the keychain."
+            exit 1
+          fi
+          echo "Signing identity: $IDENTITY"
+
+          # electron-builder picks the identity out of this keychain; no CSC_LINK,
+          # so it does not create one of its own.
+          export CSC_KEYCHAIN="$KEYCHAIN"
           export APPLE_API_KEY="$PWD/asc.p8"
           npm run dist:mac
 
@@ -100,6 +125,11 @@ jobs:
           # it too: that is what a buyer actually downloads, and a stapled image
           # clears Gatekeeper with no network.
           for dmg in release/*.dmg; do
+            # Gatekeeper rejected the image as "no usable signature": notarising
+            # and stapling an image does not code-sign it, and it needs both.
+            echo "--- signing $dmg"
+            codesign --sign "$IDENTITY" --timestamp --keychain "$KEYCHAIN" "$dmg"
+
             echo "--- notarising $dmg"
             xcrun notarytool submit "$dmg" --key asc.p8 \
               --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
